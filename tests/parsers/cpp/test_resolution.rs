@@ -8,8 +8,9 @@ use codanna::{FileId, SymbolKind};
 #[test]
 fn test_cpp_resolution_with_real_code() {
     // Read the comprehensive C++ example
-    let cpp_code = std::fs::read_to_string("examples/cpp/comprehensive.cpp")
-        .expect("Failed to read comprehensive.cpp example");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cpp/comprehensive.cpp");
+    let cpp_code = std::fs::read_to_string(path).expect("Failed to read comprehensive.cpp example");
 
     println!("\n=== C++ RESOLUTION INTEGRATION TEST ===");
     println!("Testing with {} bytes of C++ code", cpp_code.len());

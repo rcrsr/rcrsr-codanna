@@ -13,6 +13,7 @@ use std::path::Path;
 #[test]
 #[ignore = "Requires local .codanna/settings.toml with TypeScript config_files and examples/typescript/ directory"]
 fn test_typescript_resolution_pipeline() {
+    let _cwd = crate::CwdGuard::hold();
     // Step 1: Load settings (which now has tsconfig paths configured)
     let settings = Settings::load().expect("Failed to load settings");
 
@@ -161,6 +162,7 @@ fn test_typescript_resolution_pipeline() {
 #[test]
 #[ignore = "Requires local .codanna/settings.toml with TypeScript config_files and examples/typescript/ directory"]
 fn test_typescript_extends_chain() {
+    let _cwd = crate::CwdGuard::hold();
     // Test that the extends chain is properly resolved
     let settings = Settings::load().expect("Failed to load settings");
 

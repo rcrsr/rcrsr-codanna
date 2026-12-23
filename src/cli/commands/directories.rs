@@ -32,7 +32,7 @@ pub fn add_paths_to_settings(
     strict: bool,
 ) -> Result<(Settings, Vec<PathBuf>, Vec<SkippedPath>), String> {
     // Load settings from file
-    let mut settings = Settings::load_from(config_path)
+    let mut settings = Settings::load_for_edit(config_path)
         .map_err(|e| format!("Error loading configuration: {e}"))?;
 
     let mut added_paths = Vec::new();
@@ -132,7 +132,7 @@ pub fn run_add_dir(path: PathBuf, cli_config: Option<&Path>) {
 pub fn run_remove_dir(path: PathBuf, cli_config: Option<&Path>) {
     let config_path = resolve_config_path(cli_config);
 
-    let mut settings = Settings::load_from(&config_path).unwrap_or_else(|e| {
+    let mut settings = Settings::load_for_edit(&config_path).unwrap_or_else(|e| {
         eprintln!("Error loading configuration: {e}");
         std::process::exit(1);
     });
@@ -183,12 +183,14 @@ pub fn run_list_dirs(config: &Settings) {
     }
 }
 
-fn resolve_config_path(cli_config: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_config_path(cli_config: Option<&Path>) -> PathBuf {
     if let Some(custom_path) = cli_config {
         custom_path.to_path_buf()
     } else {
         Settings::find_workspace_config().unwrap_or_else(|| {
-            eprintln!("Error: No configuration file found. Run 'codanna init' first.");
+            eprintln!(
+                "Error: No configuration file found. Run 'codanna init' first, or pass --config to use a parent workspace."
+            );
             std::process::exit(1);
         })
     }

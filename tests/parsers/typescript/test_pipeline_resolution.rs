@@ -3,6 +3,7 @@
 //! Tests that `build_resolution_context_with_pipeline_cache()` works with
 //! TypeScript settings including tsconfig path aliases like `@/components/*`.
 
+use crate::CwdGuard;
 use codanna::config::Settings;
 use codanna::indexing::pipeline::types::{CallerContext, SymbolLookupCache};
 use codanna::parsing::resolution::ProjectResolutionEnhancer;
@@ -116,6 +117,7 @@ fn test_pipeline_cache_language_filter() {
 /// Test build_resolution_context_with_pipeline_cache with local symbols.
 #[test]
 fn test_behavior_pipeline_cache_local_symbols() {
+    let _cwd = CwdGuard::hold();
     let settings = Settings::load().expect("Failed to load settings");
     let factory = ParserFactory::new(Arc::new(settings));
     let behavior = factory.create_behavior_from_registry(LanguageId::new("typescript"));
@@ -196,6 +198,7 @@ fn test_path_alias_enhancement() {
 #[test]
 #[ignore = "Requires .codanna/settings.toml with TypeScript config_files"]
 fn test_pipeline_resolution_with_settings() {
+    let _cwd = CwdGuard::hold();
     // Load settings and rebuild cache
     let settings = Settings::load().expect("Failed to load settings");
 
@@ -277,19 +280,12 @@ fn test_pipeline_cache_import_resolution() {
 
 /// Integration test: Full pipeline isolation with temp directory.
 ///
-/// Both cwd-mutating tests take this lock: process cwd is global state and
-/// parallel test threads would read each other's temp `.codanna`.
-static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Creates isolated test environment with its own .codanna, tsconfig, and source files.
 /// Tests that build_resolution_context_with_pipeline_cache resolves path aliases correctly.
 #[test]
 fn test_behavior_pipeline_cache_isolated() {
-    use std::env;
     use std::fs;
     use tempfile::TempDir;
-
-    let _cwd_guard = CWD_LOCK.lock().unwrap();
 
     // Create isolated test environment
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -325,8 +321,7 @@ fn test_behavior_pipeline_cache_isolated() {
     .expect("Failed to write resolution rules");
 
     // Change to temp directory so .codanna is found
-    let original_dir = env::current_dir().expect("Failed to get cwd");
-    env::set_current_dir(temp_path).expect("Failed to change to temp dir");
+    let _cwd = CwdGuard::enter(temp_path);
 
     // Now run the actual test
     use codanna::parsing::typescript::behavior::TypeScriptBehavior;
@@ -383,9 +378,6 @@ fn test_behavior_pipeline_cache_isolated() {
 
     let resolved = scope.resolve("Button");
 
-    // Restore original directory before asserting
-    env::set_current_dir(original_dir).expect("Failed to restore cwd");
-
     assert!(
         resolved.is_some(),
         "Button should resolve via @components/Button path alias"
@@ -402,12 +394,9 @@ fn test_redirecting_config_withholds_dangling_evidence() {
     use codanna::parsing::resolution::ImportOrigin;
     use codanna::parsing::typescript::behavior::TypeScriptBehavior;
     use codanna::parsing::{LanguageBehavior, PipelineSymbolCache};
-    use std::env;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
-    let _cwd_guard = CWD_LOCK.lock().unwrap();
 
     for redirected in [true, false] {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -438,8 +427,7 @@ fn test_redirecting_config_withholds_dangling_evidence() {
             .expect("write rules");
         }
 
-        let original_dir = env::current_dir().expect("cwd");
-        env::set_current_dir(&temp_path).expect("chdir to temp");
+        let _cwd = CwdGuard::enter(&temp_path);
         // The behaviors cache loaded rules per thread for one second; a
         // fresh thread reads the files written above.
         let outcome = std::thread::spawn(|| {
@@ -492,7 +480,6 @@ fn test_redirecting_config_withholds_dangling_evidence() {
             out
         })
         .join();
-        env::set_current_dir(original_dir).expect("restore cwd");
 
         for (lang, origin, installed) in outcome.expect("builder thread") {
             if redirected {
@@ -513,11 +500,8 @@ fn test_redirecting_config_withholds_dangling_evidence() {
 /// (wiki: story-bug-core-provider-config-lookup-out-of-tree).
 #[test]
 fn test_module_path_from_file_out_of_tree_absolute_mappings() {
-    use std::env;
     use std::fs;
     use tempfile::TempDir;
-
-    let _cwd_guard = CWD_LOCK.lock().unwrap();
 
     let workspace = TempDir::new().expect("workspace dir");
     let repo = TempDir::new().expect("repo dir");
@@ -544,8 +528,7 @@ fn test_module_path_from_file_out_of_tree_absolute_mappings() {
     let rules = resolution_rules_json(&tsconfig_path, repo.path());
     fs::write(resolvers_dir.join("typescript_resolution.json"), rules).expect("write rules");
 
-    let original_dir = env::current_dir().expect("cwd");
-    env::set_current_dir(workspace.path()).expect("enter workspace");
+    let _cwd = CwdGuard::enter(workspace.path());
 
     use codanna::parsing::LanguageBehavior;
     use codanna::parsing::typescript::behavior::TypeScriptBehavior;
@@ -556,8 +539,6 @@ fn test_module_path_from_file_out_of_tree_absolute_mappings() {
         repo.path(),
         &["ts", "tsx", "js", "jsx"],
     );
-
-    env::set_current_dir(original_dir).expect("restore cwd");
 
     assert_eq!(
         module_path.as_deref(),

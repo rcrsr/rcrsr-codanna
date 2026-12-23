@@ -66,7 +66,7 @@ use crate::serve_tls;
 #[derive(Debug, Error)]
 pub enum ProxyError {
     #[error(
-        "could not resolve workspace root: no '.codanna' directory found in the current directory or its ancestors"
+        "could not resolve workspace root: no '.codanna' directory found for the current directory within its repository; run `codanna init`, or pass `--config` with a file that sets `workspace_root`"
     )]
     NoWorkspaceRoot,
 

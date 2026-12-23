@@ -4,6 +4,75 @@
 // Re-export the parser test modules
 // Each test file in parsers/ needs to be included here
 
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tempfile::TempDir;
+
+/// Process cwd is global state shared by all test threads: every test in this
+/// binary that changes or reads the cwd takes a [`CwdGuard`], which holds this
+/// lock until the cwd is restored.
+static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Holds CWD_LOCK; on drop restores the cwd, then releases the lock.
+struct CwdGuard {
+    original: PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl CwdGuard {
+    /// For tests that read the cwd.
+    fn hold() -> Self {
+        // A poisoned lock is safe to take: the drop has already restored the cwd.
+        let lock = CWD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let original = env::current_dir().expect("the test process cwd must exist");
+        Self {
+            original,
+            _lock: lock,
+        }
+    }
+
+    /// Takes the guard, then changes to `dir`.
+    fn enter(dir: &Path) -> Self {
+        let guard = Self::hold();
+        env::set_current_dir(dir).expect("the directory to enter must exist");
+        guard
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        // A second panic while unwinding would abort the whole binary.
+        if let Err(e) = env::set_current_dir(&self.original)
+            && !std::thread::panicking()
+        {
+            panic!("failed to restore cwd to {}: {e}", self.original.display());
+        }
+    }
+}
+
+#[test]
+fn test_cwd_guard_restores_cwd_after_panic() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let dir = temp_dir.path().to_path_buf();
+
+    let outcome = std::thread::spawn(move || {
+        let _cwd = CwdGuard::enter(&dir);
+        panic!("deliberate panic while the guard is held");
+    })
+    .join();
+    assert!(outcome.is_err(), "the spawned thread should have panicked");
+
+    let _cwd = CwdGuard::hold();
+    let current = env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .expect("canonical cwd");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .expect("canonical manifest dir");
+    assert_eq!(current, manifest_dir, "the cwd should have been restored");
+}
+
 #[path = "parsers/typescript/test_resolution_pipeline.rs"]
 mod test_typescript_resolution_pipeline;
 

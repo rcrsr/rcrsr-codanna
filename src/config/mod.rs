@@ -589,26 +589,14 @@ impl Settings {
     /// Load configuration from all sources
     pub fn load() -> Result<Self, Box<figment::Error>> {
         // Try to find the workspace root by looking for config directory
-        let local_dir = crate::init::local_dir_name();
         let found_config = Self::find_workspace_config();
-        let config_path = found_config
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(local_dir).join("settings.toml"));
 
-        Figment::new()
-            // Start with defaults
-            .merge(Serialized::defaults(Settings::default()))
-            // Layer in config file if it exists
-            .merge(Toml::file(config_path))
+        // Defaults, then the workspace config file if there is one
+        file_layers(found_config.as_deref())
             // Layer in environment variables with CI_ prefix
             // Use double underscore (__) to separate nested levels
             // Single underscore (_) remains as is within field names
-            .merge(Env::prefixed("CI_").map(|key| {
-                key.as_str()
-                    .to_lowercase()
-                    .replace("__", ".") // Double underscore becomes dot
-                    .into()
-            }))
+            .merge(env_overrides())
             // Extract into Settings struct
             .extract()
             .map_err(Box::new)
@@ -648,20 +636,13 @@ impl Settings {
         self
     }
 
-    /// Find the workspace root by looking for .codanna directory
-    /// Searches from current directory up to root
+    /// The `settings.toml` path of the current directory's workspace, found
+    /// as [`Settings::workspace_root`] does. The file itself may not exist.
     pub fn find_workspace_config() -> Option<PathBuf> {
-        let current = std::env::current_dir().ok()?;
-        let local_dir = crate::init::local_dir_name();
-
-        for ancestor in current.ancestors() {
-            let config_dir = ancestor.join(local_dir);
-            if config_dir.exists() && config_dir.is_dir() {
-                return Some(config_dir.join("settings.toml"));
-            }
-        }
-
-        None
+        Self::workspace_root().map(|root| {
+            root.join(crate::init::local_dir_name())
+                .join("settings.toml")
+        })
     }
 
     /// Check if configuration is properly initialized
@@ -676,7 +657,11 @@ impl Settings {
 
         // Check if settings.toml exists
         if !config_path.exists() {
-            return Err("No configuration file found".to_string());
+            return Err(
+                "No configuration file found. Run `codanna init`, or pass `--config` \
+                 to use a parent workspace"
+                    .to_string(),
+            );
         }
 
         // Try to parse the config file to check if it's valid
@@ -696,30 +681,30 @@ impl Settings {
         Ok(())
     }
 
-    /// Get the workspace root directory (where config directory is located)
+    /// Get the workspace root directory (where config directory is located):
+    /// the nearest one at or above the current directory, within its repository.
     pub fn workspace_root() -> Option<PathBuf> {
         let current = std::env::current_dir().ok()?;
-        let local_dir = crate::init::local_dir_name();
-
-        for ancestor in current.ancestors() {
-            let config_dir = ancestor.join(local_dir);
-            if config_dir.exists() && config_dir.is_dir() {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-
-        None
+        find_workspace_dir(&current, dirs::home_dir().as_deref())
     }
 
     /// Load configuration from a specific file
     pub fn load_from(path: impl AsRef<std::path::Path>) -> Result<Self, Box<figment::Error>> {
-        let config_path = path.as_ref().to_path_buf();
-        Figment::new()
-            .merge(Serialized::defaults(Settings::default()))
-            .merge(Toml::file(&config_path))
-            .merge(Env::prefixed("CI_").split("_"))
+        let path = path.as_ref();
+        file_layers(Some(path))
+            .merge(env_overrides())
             .extract()
-            .map(|settings: Settings| settings.normalize_loaded(Some(&config_path)))
+            .map(|settings: Settings| settings.normalize_loaded(Some(path)))
+            .map_err(Box::new)
+    }
+
+    /// Settings as `path` holds them, without env overrides, for callers that
+    /// save them back.
+    pub(crate) fn load_for_edit(path: impl AsRef<Path>) -> Result<Self, Box<figment::Error>> {
+        let path = path.as_ref();
+        file_layers(Some(path))
+            .extract()
+            .map(|settings: Settings| settings.normalize_loaded(Some(path)))
             .map_err(Box::new)
     }
 
@@ -737,6 +722,60 @@ impl Settings {
 
         Ok(())
     }
+}
+
+/// Defaults overlaid with exactly `path`; a missing file adds nothing.
+fn file_layers(path: Option<&Path>) -> Figment {
+    let figment = Figment::new().merge(Serialized::defaults(Settings::default()));
+    // `Toml::file` searches parent directories for a relative path, and
+    // `file_exact` errors on a missing file, so guard the exact provider.
+    match path {
+        Some(path) if path.is_file() => figment.merge(Toml::file_exact(path)),
+        _ => figment,
+    }
+}
+
+/// `CI_` overrides; `__` separates nested levels.
+fn env_overrides() -> Env {
+    Env::prefixed("CI_").split("__")
+}
+
+/// The nearest workspace directory at or above `start`, bounded by the
+/// repository. At each directory, walking upward:
+///
+/// 1. A local config directory makes it the workspace. HOME's counts only if
+///    it holds a `settings.toml` and no `.git` entry was passed on the way up,
+///    because HOME otherwise carries just the global data directory.
+/// 2. A `.git` directory marks a standalone repository: the walk stops.
+/// 3. A `.git` file marks a submodule or linked worktree: the walk notes it
+///    and continues.
+///
+/// A `.git` file does not stop the walk because such a checkout is part of
+/// another repository, so the workspace enclosing it may legitimately own it.
+/// HOME is compared canonically; the result keeps the form of `start`.
+fn find_workspace_dir(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let home = home.map(canonical);
+    let local_dir = crate::init::local_dir_name();
+    let mut passed_git = false;
+
+    for dir in start.ancestors() {
+        let config_dir = dir.join(local_dir);
+        if config_dir.is_dir() {
+            let is_home = home.as_deref() == Some(canonical(dir).as_path());
+            if !is_home || (!passed_git && config_dir.join("settings.toml").is_file()) {
+                return Some(dir.to_path_buf());
+            }
+        }
+
+        let git = dir.join(".git");
+        if git.is_dir() {
+            break;
+        }
+        passed_git |= git.is_file();
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -786,6 +825,32 @@ mod tests {
         assert_eq!(settings.index_path, expected_index_path);
         assert!(settings.indexing.parallelism > 0);
         assert!(settings.languages.contains_key("rust"));
+    }
+
+    #[test]
+    fn test_load_from_missing_file_uses_defaults() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("absent").join("settings.toml");
+
+        let settings = Settings::load_from(&config_path).unwrap();
+
+        assert_eq!(settings.version, Settings::default().version);
+        assert_eq!(settings.index_path, Settings::default().index_path);
+    }
+
+    #[test]
+    fn test_load_for_edit_reads_only_the_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("settings.toml");
+        fs::write(&config_path, "version = 2\n[indexing]\nparallelism = 3\n").unwrap();
+
+        let settings = Settings::load_for_edit(&config_path).unwrap();
+        assert_eq!(settings.version, 2);
+        assert_eq!(settings.indexing.parallelism, 3);
+
+        let missing = Settings::load_for_edit(temp_dir.path().join("absent.toml")).unwrap();
+        assert_eq!(missing.version, Settings::default().version);
+        assert_eq!(missing.index_path, Settings::default().index_path);
     }
 
     #[test]
@@ -1607,5 +1672,148 @@ max_chunk_chars = 2500
         assert_eq!(settings.documents.defaults.max_chunk_chars, 1500);
         assert_eq!(settings.documents.defaults.overlap_chars, 100);
         assert!(settings.documents.collections.is_empty());
+    }
+
+    /// A temporary tree whose root is a repository, so no walk escapes it
+    /// into whatever the system's temporary directory sits under.
+    fn bounded_tree() -> TempDir {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join(".git")).unwrap();
+        temp
+    }
+
+    fn make_local_dir(dir: &Path) {
+        fs::create_dir_all(dir.join(crate::init::local_dir_name())).unwrap();
+    }
+
+    fn make_configured(dir: &Path) {
+        make_local_dir(dir);
+        fs::write(
+            dir.join(crate::init::local_dir_name())
+                .join("settings.toml"),
+            "",
+        )
+        .unwrap();
+    }
+
+    fn make_repo(dir: &Path) {
+        fs::create_dir_all(dir.join(".git")).unwrap();
+    }
+
+    fn make_linked_checkout(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+    }
+
+    #[test]
+    fn test_workspace_dir_stops_at_standalone_repo() {
+        let temp = bounded_tree();
+        let parent = temp.path().join("parent");
+        let repo = parent.join("repo");
+        let sub = repo.join("sub");
+        make_configured(&parent);
+        make_repo(&repo);
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_workspace_dir(&repo, None), None);
+        assert_eq!(find_workspace_dir(&sub, None), None);
+    }
+
+    #[test]
+    fn test_workspace_dir_prefers_repo_own_config() {
+        let temp = bounded_tree();
+        let parent = temp.path().join("parent");
+        let repo = parent.join("repo");
+        let sub = repo.join("sub");
+        make_configured(&parent);
+        make_repo(&repo);
+        make_configured(&repo);
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_workspace_dir(&repo, None), Some(repo.clone()));
+        assert_eq!(find_workspace_dir(&sub, None), Some(repo));
+    }
+
+    #[test]
+    fn test_workspace_dir_passes_linked_checkout() {
+        let temp = bounded_tree();
+        let home = temp.path().join("home");
+        let parent = temp.path().join("parent");
+        let checkout = parent.join("checkout");
+        fs::create_dir_all(&home).unwrap();
+        // No settings.toml: only HOME's directory needs one.
+        make_local_dir(&parent);
+        make_linked_checkout(&checkout);
+
+        assert_eq!(find_workspace_dir(&checkout, Some(&home)), Some(parent));
+    }
+
+    #[test]
+    fn test_workspace_dir_linked_checkout_skips_home() {
+        let temp = bounded_tree();
+        let home = temp.path().join("home");
+        let checkout = home.join("checkout");
+        let sub = checkout.join("sub");
+        make_configured(&home);
+        make_linked_checkout(&checkout);
+        fs::create_dir_all(&sub).unwrap();
+
+        assert_eq!(find_workspace_dir(&checkout, Some(&home)), None);
+        assert_eq!(find_workspace_dir(&sub, Some(&home)), None);
+    }
+
+    #[test]
+    fn test_workspace_dir_ignores_home_without_settings() {
+        let temp = bounded_tree();
+        let home = temp.path().join("home");
+        let child = home.join("child");
+        make_local_dir(&home);
+        fs::create_dir_all(&child).unwrap();
+
+        assert_eq!(find_workspace_dir(&home, Some(&home)), None);
+        assert_eq!(find_workspace_dir(&child, Some(&home)), None);
+    }
+
+    #[test]
+    fn test_workspace_dir_accepts_configured_home() {
+        let temp = bounded_tree();
+        let home = temp.path().join("home");
+        let child = home.join("child");
+        make_configured(&home);
+        fs::create_dir_all(&child).unwrap();
+
+        assert_eq!(find_workspace_dir(&home, Some(&home)), Some(home.clone()));
+        assert_eq!(find_workspace_dir(&child, Some(&home)), Some(home.clone()));
+
+        // HOME's own repository marker is not one passed on the way up.
+        make_repo(&home);
+        assert_eq!(find_workspace_dir(&home, Some(&home)), Some(home.clone()));
+        assert_eq!(find_workspace_dir(&child, Some(&home)), Some(home.clone()));
+
+        fs::remove_dir(home.join(".git")).unwrap();
+        make_linked_checkout(&home);
+        assert_eq!(find_workspace_dir(&home, Some(&home)), Some(home.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_workspace_dir_home_symlink() {
+        let temp = bounded_tree();
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        make_local_dir(&real);
+        fs::create_dir_all(real.join("child")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // HOME without settings.toml is rejected from either spelling.
+        assert_eq!(find_workspace_dir(&real.join("child"), Some(&link)), None);
+        assert_eq!(find_workspace_dir(&link.join("child"), Some(&real)), None);
+
+        // A match keeps the spelling of the start path.
+        make_configured(&real);
+        assert_eq!(
+            find_workspace_dir(&link.join("child"), Some(&real)),
+            Some(link)
+        );
     }
 }

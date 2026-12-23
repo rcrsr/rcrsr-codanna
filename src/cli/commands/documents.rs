@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::cli::DocumentAction;
+use crate::cli::commands::directories::resolve_config_path;
 use crate::config::Settings;
 use crate::documents::{CollectionConfig, DocumentStore, IndexProgress, SearchQuery};
 use crate::io::EnvelopeEntityType;
@@ -545,14 +546,7 @@ fn run_add_collection(
     no_default: bool,
 ) {
     // Find config file
-    let config_path = if let Some(custom_path) = cli_config {
-        custom_path.clone()
-    } else {
-        Settings::find_workspace_config().unwrap_or_else(|| {
-            eprintln!("Error: No configuration file found. Run 'codanna init' first.");
-            std::process::exit(1);
-        })
-    };
+    let config_path = resolve_config_path(cli_config.map(PathBuf::as_path));
 
     // Canonicalize the path
     let canonical_path = match path.canonicalize() {
@@ -573,7 +567,7 @@ fn run_add_collection(
     }
 
     // Load current settings
-    let mut settings = match Settings::load() {
+    let mut settings = match Settings::load_for_edit(&config_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error loading settings: {e}");
@@ -582,9 +576,8 @@ fn run_add_collection(
     };
 
     // Check if collection already exists
-    if settings.documents.collections.contains_key(&name) {
+    if let Some(collection) = settings.documents.collections.get_mut(&name) {
         // Add path to existing collection
-        let collection = settings.documents.collections.get_mut(&name).unwrap();
         if collection.paths.contains(&canonical_path) {
             eprintln!(
                 "Path already in collection '{name}': {}",
@@ -644,17 +637,10 @@ fn run_add_collection(
 
 fn run_remove_collection(_config: &Settings, cli_config: Option<&PathBuf>, name: String) {
     // Find config file
-    let config_path = if let Some(custom_path) = cli_config {
-        custom_path.clone()
-    } else {
-        Settings::find_workspace_config().unwrap_or_else(|| {
-            eprintln!("Error: No configuration file found. Run 'codanna init' first.");
-            std::process::exit(1);
-        })
-    };
+    let config_path = resolve_config_path(cli_config.map(PathBuf::as_path));
 
     // Load current settings
-    let mut settings = match Settings::load() {
+    let mut settings = match Settings::load_for_edit(&config_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error loading settings: {e}");

@@ -1217,7 +1217,7 @@ async fn main() {
                         cli_config: cli.config.clone(),
                         dry_run_output,
                     },
-                    &mut config,
+                    &config,
                     &mut build,
                     sync_made_changes,
                 );

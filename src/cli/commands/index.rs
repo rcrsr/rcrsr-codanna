@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cli::commands::directories::{SkipReason, add_paths_to_settings};
+use crate::cli::commands::directories::{SkipReason, add_paths_to_settings, resolve_config_path};
 use crate::config::Settings;
 use crate::error::IndexError;
 use crate::indexing::DryRunOutput;
@@ -39,7 +39,7 @@ pub struct IndexArgs {
 /// returns.
 pub fn run(
     args: IndexArgs,
-    config: &mut Settings,
+    config: &Settings,
     indexer: &mut IndexFacade,
     sync_made_changes: Option<bool>,
 ) -> bool {
@@ -88,17 +88,10 @@ pub fn run(
     // Determine paths to index
     let paths_to_index = if !paths.is_empty() {
         // CLI paths provided - add them to settings.toml first
-        let config_path = if let Some(custom_path) = cli_config {
-            custom_path
-        } else {
-            Settings::find_workspace_config().unwrap_or_else(|| {
-                eprintln!("Error: No configuration file found. Run 'codanna init' first.");
-                std::process::exit(1);
-            })
-        };
+        let config_path = resolve_config_path(cli_config.as_deref());
 
         match add_paths_to_settings(&paths, &config_path, false) {
-            Ok((updated_settings, added_paths, skipped_paths)) => {
+            Ok((_, added_paths, skipped_paths)) => {
                 if !added_paths.is_empty() {
                     eprintln!("Added {} path(s) to settings.toml", added_paths.len());
                 }
@@ -127,8 +120,6 @@ pub fn run(
                         ),
                     }
                 }
-                // Update config with the new settings
-                *config = updated_settings;
                 paths
             }
             Err(e) => {

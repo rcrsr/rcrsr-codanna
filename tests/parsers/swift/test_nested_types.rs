@@ -110,7 +110,8 @@ public final class DataStreamRequest: Request, @unchecked Sendable {
 
 #[test]
 fn test_alamofire_datastreamrequest_nested_types() {
-    let path = Path::new("test_monorepos/Alamofire/Source/Core/DataStreamRequest.swift");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test_monorepos/Alamofire/Source/Core/DataStreamRequest.swift");
     if !path.exists() {
         eprintln!("Skipping test - Alamofire not available");
         return;

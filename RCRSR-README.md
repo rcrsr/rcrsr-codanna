@@ -40,6 +40,7 @@ how, see the commit history.
     - [Configuration](#configuration-1)
   - [`ignore_patterns` now excludes files during indexing](#ignore_patterns-now-excludes-files-during-indexing)
   - [Indexing no longer depends on the working directory](#indexing-no-longer-depends-on-the-working-directory)
+  - [Workspace lookup stops at the repository boundary](#workspace-lookup-stops-at-the-repository-boundary)
   - [Document collection controls (`search_documents`)](#document-collection-controls-search_documents)
   - [MCP tool enhancements for agent workflows](#mcp-tool-enhancements-for-agent-workflows)
 - [Identifying the fork](#identifying-the-fork)
@@ -852,6 +853,71 @@ from another cwd produced a silently empty index that still reported success,
 and `serve --watch` started from elsewhere failed every reindex with
 `No such file or directory`. Both now resolve against `workspace_root` and are
 covered by regression tests.
+
+## Workspace lookup stops at the repository boundary
+
+Without `--config`, codanna looks for `.codanna/` in the current directory and
+then in each parent. That walk used to run to the filesystem root, so
+`codanna index .` at the root of an uninitialized Git repository could pick up
+an ancestor `~/.codanna/settings.toml` and scan your home directory
+([bartolli/codanna#142](https://github.com/bartolli/codanna/issues/142)). At each directory,
+walking upward, the fork now applies three rules in this order:
+
+1. A `.codanna/` directory makes that directory the workspace. Your home
+   directory is the exception: its `.codanna/` counts only if it holds a
+   `settings.toml` **and** no `.git` file was passed on the way up, because it
+   otherwise holds just codanna's global data.
+2. A `.git` **directory** marks a standalone repository: the walk stops.
+3. A `.git` **file** marks a submodule or linked worktree: the walk continues,
+   so the workspace of an enclosing repository still applies.
+
+When nothing is found, `codanna index` initializes `.codanna/` in the current
+directory (unless you pass `--config`). `add-dir`, `remove-dir`,
+`documents add-collection`, `documents remove-collection`, and `serve --proxy`
+fail instead of using a configuration outside the repository.
+
+The other commands, such as `retrieve`, `config`, `list-dirs` and `serve`, run
+on the built-in defaults in an uninitialized repository and print the existing
+`No configuration file found` warning. Settings from an ancestor workspace do
+not apply there: for example, `server.mode = "proxy"` in
+`~/.codanna/settings.toml` has no effect.
+
+`CI_` environment variables override settings, and `__` separates nested levels,
+with or without `--config` (`CI_INDEXING__PARALLELISM=8` sets
+`indexing.parallelism`). A single underscore is part of the field name. The
+overrides are never written to `settings.toml`.
+
+### Behaviour change: parent workspaces over several repositories
+
+A workspace in a parent directory of several standalone repositories is **no
+longer inherited** from inside those repositories. To keep using it, name its
+configuration explicitly:
+
+```bash
+codanna --config /work/parent/.codanna/settings.toml index
+```
+
+A file created by `codanna init` already records `workspace_root`. A
+hand-written one must set it, as a top-level key above the first `[table]`,
+because loading with `--config` does not derive it from the file's location:
+
+```toml
+workspace_root = "/work/parent"
+```
+
+A submodule or linked worktree still inherits a parent workspace only when no
+`.git` directory lies between it and that workspace, and the workspace is not
+your home directory. The workspace directory's own `.git` does not count,
+because its `.codanna/` is checked first. So a submodule of a repository that
+sits under a parent workspace, or a worktree nested inside such a repository,
+no longer inherits that workspace.
+
+### Check for an accidental home configuration
+
+Look for `~/.codanna/settings.toml`. If you did not create it on purpose, delete
+that file (not the `~/.codanna/` directory, which holds global data). The fix
+does not delete it for you, and non-Git directories under your home directory
+still inherit it.
 
 ## Document collection controls (`search_documents`)
 
