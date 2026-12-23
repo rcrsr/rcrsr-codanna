@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Development tooling:** The Conduct tooling configuration is upgraded, with no change to codanna's behavior. ([#122](https://github.com/rcrsr/rcrsr-codanna/pull/122))
+
 ## [0.18.0+rcrsr.14] - 2026-11-23
 
 ### Changed
