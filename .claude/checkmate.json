@@ -19,6 +19,20 @@
             "parser": "jsonl",
             "_conduct": true
           }
+        ],
+        ".json": [
+          {
+            "name": "adr-curation-output",
+            "command": "node",
+            "args": [
+              "conduct/resources/scripts/check-adr-curation-output.mjs",
+              "--file",
+              "$FILE",
+              "--json"
+            ],
+            "parser": "jsonl",
+            "_conduct": true
+          }
         ]
       },
       "_conduct": true
