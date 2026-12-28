@@ -135,8 +135,8 @@ pub fn init_profile_infrastructure() -> Result<(), std::io::Error> {
 /// Create symlink from local FastEmbed cache to global models
 /// Note: With fastembed 5.0+, we use with_cache_dir() API instead of relying on symlinks
 /// This function is kept for backward compatibility and cleanup of old setups
-pub fn create_fastembed_symlink() -> Result<(), std::io::Error> {
-    let local_cache = PathBuf::from(fastembed_cache_name());
+pub fn create_fastembed_symlink(root: &Path) -> Result<(), std::io::Error> {
+    let local_cache = root.join(fastembed_cache_name());
     let global_models = models_dir();
 
     // Check if symlink already exists and is correct

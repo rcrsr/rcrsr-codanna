@@ -865,15 +865,26 @@ walking upward, the fork now applies three rules in this order:
 
 1. A `.codanna/` directory makes that directory the workspace. Your home
    directory is the exception: its `.codanna/` counts only if it holds a
-   `settings.toml` **and** no `.git` file was passed on the way up, because it
-   otherwise holds just codanna's global data.
-2. A `.git` **directory** marks a standalone repository: the walk stops.
-3. A `.git` **file** marks a submodule or linked worktree: the walk continues,
-   so the workspace of an enclosing repository still applies.
+   `settings.toml` **and** no submodule or linked worktree was passed on the
+   way up, because it otherwise holds just codanna's global data. A rejected
+   home `.codanna/` ends the walk.
+2. A `.git` **file** starting with `gitdir:` marks a linked worktree if its
+   target ends in `worktrees/<name>`, or a submodule if its target is under the
+   `modules` of a `*.git` or worktree git directory. The walk continues, so the
+   workspace of an enclosing repository still applies. A submodule of a
+   repository whose git directory is not named `*.git` counts as standalone.
+3. Any other `.git` entry (a directory, a `--separate-git-dir` file, a dangling
+   symlink) marks a standalone repository: the walk stops.
 
 When nothing is found, `codanna index` initializes `.codanna/` in the current
-directory (unless you pass `--config`). `add-dir`, `remove-dir`,
-`documents add-collection`, `documents remove-collection`, and `serve --proxy`
+directory (unless you pass `--config`). In your home directory it does not: with
+no `~/.codanna/settings.toml`, it writes nothing and exits with an error; run
+`codanna init` there to create a home workspace. If the discovered workspace
+directory is a repository root (it has a `.git` entry) and has no
+`settings.toml`, `index` creates the file there; otherwise it initializes the
+current directory. `serve` in an uninitialized repository writes
+`.codanna/index` in the current directory, without a `settings.toml`.
+`add-dir`, `remove-dir`, `documents add-collection`, `documents remove-collection`, and `serve --proxy`
 fail instead of using a configuration outside the repository.
 
 The other commands, such as `retrieve`, `config`, `list-dirs` and `serve`, run
@@ -885,7 +896,16 @@ not apply there: for example, `server.mode = "proxy"` in
 `CI_` environment variables override settings, and `__` separates nested levels,
 with or without `--config` (`CI_INDEXING__PARALLELISM=8` sets
 `indexing.parallelism`). A single underscore is part of the field name. The
-overrides are never written to `settings.toml`.
+overrides are never written to `settings.toml`. A variable that names a whole
+table with a value that is not a table, such as `CI_SERVER=yes` set by CI
+runners, is ignored.
+
+`reindex` with explicit paths confines them to `workspace_root` (or the
+`--config` file's workspace, see below), else to the current directory.
+
+A `--config` path names exactly that file: a relative one is no longer searched
+for in parent directories, and a path that is not a file prints a warning and
+uses the defaults.
 
 ### Behaviour change: parent workspaces over several repositories
 
@@ -897,9 +917,11 @@ configuration explicitly:
 codanna --config /work/parent/.codanna/settings.toml index
 ```
 
-A file created by `codanna init` already records `workspace_root`. A
-hand-written one must set it, as a top-level key above the first `[table]`,
-because loading with `--config` does not derive it from the file's location:
+A file created by `codanna init` already records `workspace_root`. A file that
+sits directly inside a `.codanna/` directory and sets none gets the directory
+holding that `.codanna/` for finding the server and confining `reindex` paths.
+Paths in its index stay as they were stored before. A file kept elsewhere must
+set it, as a top-level key above the first `[table]`:
 
 ```toml
 workspace_root = "/work/parent"

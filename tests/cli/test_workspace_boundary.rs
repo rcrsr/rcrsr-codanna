@@ -370,6 +370,15 @@ fn test_missing_relative_config_does_not_load_ancestor() {
         !stdout.contains("parallelism = 97"),
         "a missing --config file must not load the parent's\n{stdout}\n{stderr}"
     );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("Warning: --config ")
+                && line.contains(".codanna/settings.toml")
+                && line.contains("default configuration")),
+        "a missing --config file must be reported on stderr\n{stdout}\n{stderr}"
+    );
+    assert!(!stdout.contains("Warning:"), "{stdout}\n{stderr}");
 
     let (exit, stdout, stderr) = run_in(
         &home,
@@ -395,9 +404,13 @@ fn test_missing_relative_config_does_not_load_ancestor() {
         Some(97),
         "the parent's values must not be copied\n{saved}"
     );
-    assert!(
-        saved.get("workspace_root").is_none(),
-        "the parent's workspace_root must not be copied\n{saved}"
+    assert_eq!(
+        saved
+            .get("workspace_root")
+            .and_then(toml::Value::as_str)
+            .map(Path::new),
+        Some(repo.as_path()),
+        "the new file must record its own workspace\n{saved}"
     );
     assert_eq!(
         read(&parent_file),
@@ -552,5 +565,208 @@ fn test_index_from_subdirectory_prints_workspace_index_path() {
     assert!(
         !sub.join(".codanna").exists(),
         "no workspace may be created in the subdirectory"
+    );
+}
+
+#[test]
+fn test_index_completes_workspace_directory_without_settings() {
+    let (_temp, root, home) = isolated_tree();
+    let repo = root.join("repo");
+    make_uninitialized_repo(&repo);
+    make_dir(&repo.join(".codanna"));
+    let sub = repo.join("src");
+
+    let (exit, stdout, stderr) = run_in(&home, &sub, &["index", "lib.rs", "--no-progress"]);
+
+    assert_eq!(exit, 0, "index must succeed\n{stdout}\n{stderr}");
+    assert!(
+        repo.join(".codanna/settings.toml").is_file(),
+        "the settings belong in the workspace directory\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !sub.join(".codanna").exists(),
+        "no workspace may be created in the subdirectory\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn test_index_in_home_without_workspace_fails_and_writes_nothing() {
+    let (_temp, _root, home) = isolated_tree();
+    make_dir(&home.join(".codanna"));
+    write(&home.join("lib.rs"), "pub fn home_symbol() {}\n");
+
+    for args in [&["index"][..], &["index", "."][..]] {
+        let (exit, stdout, stderr) = run_in(&home, &home, args);
+
+        assert_eq!(exit, 1, "{args:?}\n{stdout}\n{stderr}");
+        let error = error_line(&stderr);
+        assert!(
+            error.contains("home directory has no codanna workspace")
+                && error.contains("codanna init")
+                && error.contains("--config"),
+            "{args:?}\n{stdout}\n{stderr}"
+        );
+        for created in [".codanna/settings.toml", ".codanna/index", ".codannaignore"] {
+            assert!(
+                !home.join(created).exists(),
+                "{args:?} must not create {created}\n{stdout}\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_index_in_home_after_init() {
+    let (_temp, _root, home) = isolated_tree();
+    write(&home.join("lib.rs"), "pub fn home_symbol() {}\n");
+
+    let (exit, stdout, stderr) = run_in(&home, &home, &["init"]);
+    assert_eq!(exit, 0, "init must succeed\n{stdout}\n{stderr}");
+
+    let (exit, stdout, stderr) = run_in(&home, &home, &["index", ".", "--no-progress"]);
+    assert_eq!(exit, 0, "index must succeed\n{stdout}\n{stderr}");
+
+    let (exit, stdout, stderr) = run_in(&home, &home, &["retrieve", "symbol", "home_symbol"]);
+    assert_eq!(exit, 0, "the symbol must be found\n{stdout}\n{stderr}");
+}
+
+#[test]
+fn test_index_in_home_with_corrupt_settings_reports_config_error() {
+    let (_temp, _root, home) = isolated_tree();
+    write(&home.join(".codanna/settings.toml"), "not toml [\n");
+
+    let (exit, stdout, stderr) = run_in(&home, &home, &["index", "."]);
+
+    assert_ne!(exit, 0, "index must fail\n{stdout}\n{stderr}");
+    assert!(stderr.contains("Configuration error"), "{stdout}\n{stderr}");
+}
+
+#[test]
+fn test_index_does_not_adopt_stray_config_dir_outside_repository_root() {
+    let (_temp, root, home) = isolated_tree();
+    let stray = root.join("plain");
+    make_dir(&stray.join(".codanna"));
+    let sub = stray.join("sub");
+    write(&sub.join("lib.rs"), "pub fn sub_symbol() {}\n");
+
+    let (exit, stdout, stderr) = run_in(&home, &sub, &["index", "lib.rs", "--no-progress"]);
+
+    assert_eq!(exit, 0, "index must succeed\n{stdout}\n{stderr}");
+    let initialized = format!("Initializing project configuration in {}", sub.display());
+    assert!(
+        stderr.lines().any(|line| line == initialized),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        sub.join(".codanna/settings.toml").is_file(),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        !stray.join(".codanna/settings.toml").exists(),
+        "the stray directory must be left alone\n{stdout}\n{stderr}"
+    );
+}
+
+/// A `--config` file without `workspace_root` still names its workspace, so
+/// `reindex` accepts paths inside it from any directory below.
+#[test]
+fn test_reindex_with_config_is_confined_to_the_config_workspace() {
+    let (_temp, root, home) = isolated_tree();
+    let parent = root.join("parent");
+    write(
+        &parent.join(".codanna/settings.toml"),
+        "[semantic_search]\nenabled = false\n",
+    );
+    write(&parent.join("other/other.rs"), "pub fn other_symbol() {}\n");
+    write(&root.join("outside.rs"), "pub fn outside_symbol() {}\n");
+    let sub = parent.join("sub");
+    make_dir(&sub);
+    let config = "../.codanna/settings.toml";
+    let (exit, stdout, stderr) = run_in(
+        &home,
+        &sub,
+        &["--config", config, "index", "../other", "--no-progress"],
+    );
+    assert_eq!(exit, 0, "index must succeed\n{stdout}\n{stderr}");
+
+    let reindex = |path: &Path| {
+        let args = format!(
+            "{{\"paths\":[{:?}]}}",
+            path.to_str().expect("UTF-8 temp path")
+        );
+        run_in(
+            &home,
+            &sub,
+            &["--config", config, "mcp", "reindex", "--args", &args],
+        )
+    };
+
+    let (exit, stdout, stderr) = reindex(&parent.join("other/other.rs"));
+    assert_eq!(exit, 0, "a workspace path\n{stdout}\n{stderr}");
+
+    let (exit, stdout, stderr) = reindex(&root.join("outside.rs"));
+    assert_ne!(exit, 0, "an outside path\n{stdout}\n{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("outside the workspace root"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn test_relative_config_below_current_dir_keeps_index_in_workspace() {
+    let (_temp, root, home) = isolated_tree();
+    let parent = root.join("parent");
+    make_workspace_with_decoy(&parent);
+
+    let (exit, stdout, stderr) = run_in(
+        &home,
+        &root,
+        &[
+            "--config",
+            "parent/.codanna/settings.toml",
+            "index",
+            "--no-progress",
+        ],
+    );
+
+    assert_eq!(exit, 0, "index must succeed\n{stdout}\n{stderr}");
+    assert!(
+        index_root(&parent).join("current").is_file(),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        !parent.join("parent").exists(),
+        "the index must not be nested under the workspace\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn test_table_named_ci_variables_are_ignored() {
+    let (_temp, root, home) = isolated_tree();
+    let parent = root.join("parent");
+    let settings = make_workspace_with_decoy(&parent);
+    let config = settings.to_str().expect("UTF-8 temp path");
+    let env = [
+        ("CI_SERVER", "yes"),
+        ("CI_LOGGING", "1"),
+        ("CI_SERVER__MODE", "http"),
+    ];
+
+    for args in [&["config"][..], &["--config", config, "config"][..]] {
+        let (exit, stdout, stderr) = run_in_with_env(&home, &parent, &env, args);
+
+        assert_eq!(exit, 0, "{args:?}\n{stdout}\n{stderr}");
+        assert!(
+            stdout.lines().any(|line| line.trim() == "mode = \"http\""),
+            "the `__` form must still override\n{stdout}\n{stderr}"
+        );
+    }
+
+    let inline = [("CI_SERVER", "{mode=\"http\"}")];
+    let (exit, stdout, stderr) = run_in_with_env(&home, &parent, &inline, &["config"]);
+    assert_eq!(exit, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "mode = \"http\""),
+        "an inline table must still override\n{stdout}\n{stderr}"
     );
 }

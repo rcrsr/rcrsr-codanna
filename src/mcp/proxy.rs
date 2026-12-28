@@ -66,7 +66,7 @@ use crate::serve_tls;
 #[derive(Debug, Error)]
 pub enum ProxyError {
     #[error(
-        "could not resolve workspace root: no '.codanna' directory found for the current directory within its repository; run `codanna init`, or pass `--config` with a file that sets `workspace_root`"
+        "could not resolve workspace root: no usable codanna workspace found for the current directory within its repository; run `codanna init`, or pass `--config` with a file that sets `workspace_root`"
     )]
     NoWorkspaceRoot,
 
@@ -1222,6 +1222,10 @@ pub async fn serve_proxy(
     // `reqwest::Client` built by rmcp's bundled HTTP transport when this
     // function is the entry point. Mirrors the install in `main.rs`.
     crate::serve_tls::ensure_crypto_provider_installed();
+
+    // The backing server is spawned with the workspace root as its current
+    // directory, where a relative `--config` would name another file.
+    let config_path = config_path.as_deref().map(crate::config::absolutize);
 
     let workspace_root =
         serve_discovery::resolve_workspace_root(&config).ok_or(ProxyError::NoWorkspaceRoot)?;
