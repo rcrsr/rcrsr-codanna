@@ -118,8 +118,9 @@ impl DiscoverStage {
 
                 warn_if_skipped_symlink_dir(&entry, follow_links);
 
-                // Skip directories
-                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                // Keep regular files only - matches FileWalker behavior. An
+                // unfollowed symlink reports its own type, so it is dropped.
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     return ignore::WalkState::Continue;
                 }
 
@@ -290,7 +291,7 @@ impl DiscoverStage {
         for entry in walker.flatten() {
             warn_if_skipped_symlink_dir(&entry, follow_links);
 
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
 
@@ -740,5 +741,79 @@ mod tests {
             "an old equal mtime must be skipped without a content read; got {:?}",
             result.modified_files
         );
+    }
+
+    /// A workspace holding one regular file, one symlink to a file inside the
+    /// workspace and one symlink to a file outside it.
+    #[cfg(unix)]
+    fn symlinked_file_fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let workspace = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("real.rs"), "fn real() {}\n").unwrap();
+        fs::write(root.join("inside_target.rs"), "fn inside() {}\n").unwrap();
+        fs::write(outside.path().join("secret.rs"), "fn secret() {}\n").unwrap();
+        symlink(root.join("inside_target.rs"), src.join("inside_link.rs")).unwrap();
+        symlink(outside.path().join("secret.rs"), src.join("escape_link.rs")).unwrap();
+        (workspace, outside, root)
+    }
+
+    #[cfg(unix)]
+    fn discovering_stage(root: &Path, follow_links: bool) -> DiscoverStage {
+        let mut settings = Settings {
+            workspace_root: Some(root.to_path_buf()),
+            ..Default::default()
+        };
+        settings.indexing.follow_links = follow_links;
+        DiscoverStage::new(root.join("src"), 2).with_settings(Arc::new(settings))
+    }
+
+    #[cfg(unix)]
+    fn sorted_names(paths: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
+        let mut names: Vec<String> = paths
+            .into_iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_skips_symlinked_files_when_links_are_not_followed() {
+        let (_workspace, _outside, root) = symlinked_file_fixture();
+        let (sender, receiver) = bounded(100);
+
+        discovering_stage(&root, false).run(sender).unwrap();
+
+        assert_eq!(sorted_names(receiver.iter()), ["real.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_all_files_skips_symlinked_files_when_links_are_not_followed() {
+        let (_workspace, _outside, root) = symlinked_file_fixture();
+
+        let files = discovering_stage(&root, false).collect_all_files().unwrap();
+
+        assert_eq!(sorted_names(files), ["real.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_followed_links_yield_only_symlinked_files_inside_the_workspace() {
+        let (_workspace, _outside, root) = symlinked_file_fixture();
+        let stage = discovering_stage(&root, true);
+        let (sender, receiver) = bounded(100);
+
+        stage.run(sender).unwrap();
+        let files = stage.collect_all_files().unwrap();
+
+        let expected = ["inside_link.rs", "real.rs"];
+        assert_eq!(sorted_names(receiver.iter()), expected);
+        assert_eq!(sorted_names(files), expected);
     }
 }

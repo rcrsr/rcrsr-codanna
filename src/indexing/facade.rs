@@ -1665,6 +1665,41 @@ impl IndexFacade {
         self.index_file(path)
     }
 
+    /// Whether the index walk's symlink rules admit `path`, an absolute
+    /// path reported by the watcher rather than found by a walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the symlink containment root cannot be resolved.
+    pub(crate) fn admits_watched_path(&self, path: &Path) -> crate::IndexResult<bool> {
+        let walk_root = self
+            .settings
+            .indexed_paths_cache
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            // A file indexed by name outside every registered root.
+            .or_else(|| {
+                self.settings
+                    .workspace_root
+                    .as_deref()
+                    .filter(|root| path.starts_with(root))
+            })
+            .or_else(|| path.parent())
+            .unwrap_or(path);
+        crate::indexing::walk_config::admits_links(&self.settings, walk_root, path)
+    }
+
+    /// Remove the rows stored under exactly `stored_path`, without
+    /// canonicalizing it: once a path has become a symlink, resolving it
+    /// names the target instead of the file that was indexed.
+    pub(crate) fn remove_indexed_file(&mut self, stored_path: &Path) -> crate::IndexResult<()> {
+        self.cleanup_stage()
+            .cleanup_files(&[stored_path.to_path_buf()])?;
+        Ok(())
+    }
+
     /// Remove a file from the index.
     ///
     /// Uses the Pipeline's cleanup stage to remove symbols and embeddings.
@@ -2233,6 +2268,9 @@ impl ReindexHandles {
         // reduce it to `tracing::warn!` while still reporting "reindexed 0
         // files" as if nothing were wrong.
         crate::indexing::walk_config::validate_ignore_patterns(pipeline.settings())?;
+        // Same reasoning for an unresolvable symlink containment root; a
+        // seeded build would otherwise publish with every root walk failed.
+        crate::indexing::walk_config::validate_containment_root(pipeline.settings())?;
 
         let mut indexed_dirs = Vec::new();
         let mut files_failed = 0usize;
@@ -6865,6 +6903,48 @@ mod tests {
             !generation_roots_are_stale(&facade),
             "'.' resolves to the workspace anchor, so the recorded root is still configured"
         );
+    }
+
+    // A seeded build publishes even when a root walk fails, so an
+    // unresolvable containment root must fail the reindex before any walk.
+    #[tokio::test]
+    async fn test_reindex_with_unresolvable_containment_root_errors_and_keeps_current() {
+        let _serial_guard = crate::mcp::server::REINDEX_TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src").canonicalize_or_create();
+        let seed = root.join("seed.rs");
+        std::fs::write(&seed, "pub fn seeded_symbol() {}\n").unwrap();
+        let gone = dir.path().join("moved-workspace");
+
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: Some(gone.clone()),
+            ..Default::default()
+        };
+        settings.indexing.follow_links = true;
+        settings.add_indexed_path(root).unwrap();
+        let index_root = settings.index_path.clone();
+        let mut facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        facade.index_file(&seed).unwrap();
+        IndexPersistence::new(index_root.clone())
+            .save_facade(&facade)
+            .unwrap();
+
+        let layout = IndexLayout::new(index_root);
+        let current_before = layout.read_current().unwrap();
+        let facade = Arc::new(tokio::sync::RwLock::new(facade));
+        let result = reindex_locked(&facade, None, false, None, None, None).await;
+
+        assert!(
+            matches!(result, Err(IndexError::ConfigError { .. })),
+            "expected Err(ConfigError), got: {result:?}"
+        );
+        assert_eq!(
+            layout.read_current().unwrap(),
+            current_before,
+            "a refused reindex must leave `current` unchanged"
+        );
+        assert!(!gone.exists(), "the stale root must not be recreated");
     }
 
     // Regression lock: an explicit `paths: Some(..)` reindex must never

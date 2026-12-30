@@ -1417,7 +1417,7 @@ impl UnifiedWatcher {
                 let path_for_remove = path.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let mut indexer = facade.blocking_write();
-                    indexer.remove_file(&path_for_remove)
+                    indexer.remove_indexed_file(&path_for_remove)
                 })
                 .await
                 .expect("remove_file spawn_blocking task must not panic");
@@ -1695,12 +1695,8 @@ impl UnifiedWatcher {
             if !needs_replay(entry.at, generation_started_at) {
                 continue;
             }
-            let action = match entry.kind {
-                ReplayKind::Reindex => WatchAction::ReindexCode {
-                    path: entry.path,
-                    created: entry.created,
-                },
-                ReplayKind::Remove => WatchAction::RemoveCode { path: entry.path },
+            let Some(action) = self.replay_action(entry).await else {
+                continue;
             };
             if let Err(e) = self.execute_action(action, "watcher-replay").await {
                 tracing::error!("[watcher] replay action failed: {e}");
@@ -1709,6 +1705,44 @@ impl UnifiedWatcher {
 
         self.served_generation = Some(new_gen);
         self.journal.clear();
+    }
+
+    /// The action that re-applies `entry`. Replay bypasses the handlers, so
+    /// a reindex whose path has since become a symlink the index walk would
+    /// refuse turns into a removal. `None` drops the entry when the symlink
+    /// rules cannot be evaluated.
+    async fn replay_action(&self, entry: ReplayEntry) -> Option<WatchAction> {
+        let ReplayEntry {
+            path,
+            kind,
+            created,
+            ..
+        } = entry;
+        if matches!(kind, ReplayKind::Remove) {
+            return Some(WatchAction::RemoveCode { path });
+        }
+        let admitted = {
+            let facade = self.facade.read().await;
+            match facade.settings().workspace_root.as_deref() {
+                Some(root) => facade.admits_watched_path(&root.join(&path)),
+                // A bare file name has an empty parent; make it absolute so
+                // there is a directory to contain it.
+                None => std::path::absolute(&path)
+                    .map_err(|source| IndexError::FileRead {
+                        path: path.clone(),
+                        source,
+                    })
+                    .and_then(|absolute| facade.admits_watched_path(&absolute)),
+            }
+        };
+        match admitted {
+            Ok(true) => Some(WatchAction::ReindexCode { path, created }),
+            Ok(false) => Some(WatchAction::RemoveCode { path }),
+            Err(e) => {
+                tracing::error!("[watcher] replay of {} skipped: {e}", path.display());
+                None
+            }
+        }
     }
 
     /// Handle IndexReloaded notification - refresh all handlers.
@@ -2205,7 +2239,7 @@ fn is_writer_lock_contention(e: &crate::IndexError) -> bool {
 /// (decision 6b).
 #[derive(Debug, Clone)]
 struct ReplayEntry {
-    /// The relative path passed to the original `ReindexCode`/`RemoveCode`
+    /// The path passed to the original `ReindexCode`/`RemoveCode`
     /// action, reused verbatim when reconstructing the action for replay.
     path: PathBuf,
     /// When this action was recorded (i.e. when it actually landed), used
@@ -5456,5 +5490,282 @@ mod tests_v013 {
         std::fs::write(sub.join("b3.py"), "def b3():\n    pass\n").unwrap();
         settle_created_dir(&mut watcher, &sub).await;
         assert!(watcher.debouncer.has_pending());
+    }
+
+    /// A workspace with `root/pkg/a.py` indexed, and an outside directory
+    /// holding its own `a.py`. The index keys files relative to the workspace.
+    #[cfg(unix)]
+    struct LinkFixture {
+        _workspace: tempfile::TempDir,
+        outside: tempfile::TempDir,
+        root: PathBuf,
+        watcher: UnifiedWatcher,
+    }
+
+    #[cfg(unix)]
+    async fn link_fixture(follow_links: bool) -> LinkFixture {
+        link_fixture_with(follow_links, true).await
+    }
+
+    /// `configured` sets `settings.workspace_root`; without it the index
+    /// keys files by absolute path.
+    #[cfg(unix)]
+    async fn link_fixture_with(follow_links: bool, configured: bool) -> LinkFixture {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = workspace.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/a.py"), "def inside_marker():\n    pass\n").unwrap();
+        std::fs::write(
+            outside.path().join("a.py"),
+            "def outside_marker():\n    pass\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.join("index"),
+            workspace_root: configured.then(|| dir.clone()),
+            ..Default::default()
+        };
+        settings.indexing.follow_links = follow_links;
+        settings.add_indexed_path(root.clone()).unwrap();
+        let mut facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        facade.index_directory(&root, false).unwrap();
+        let facade = Arc::new(RwLock::new(facade));
+        let handler = CodeFileHandler::new(Arc::clone(&facade), dir.clone());
+        handler.init_cache().await;
+        let watcher = UnifiedWatcher::builder()
+            .handler(handler)
+            .broadcaster(Arc::new(NotificationBroadcaster::new(16)))
+            .indexer(facade)
+            .workspace_root(dir)
+            .build()
+            .unwrap();
+
+        LinkFixture {
+            _workspace: workspace,
+            outside,
+            root,
+            watcher,
+        }
+    }
+
+    #[cfg(unix)]
+    impl LinkFixture {
+        fn replace_file_with_outside_link(&self) {
+            let file = self.root.join("pkg/a.py");
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(self.outside.path().join("a.py"), file).unwrap();
+        }
+
+        fn replace_parent_with_outside_link(&self) {
+            let pkg = self.root.join("pkg");
+            std::fs::rename(&pkg, self.root.with_file_name("moved_pkg")).unwrap();
+            std::os::unix::fs::symlink(self.outside.path(), pkg).unwrap();
+        }
+
+        async fn modified(&mut self) {
+            let file = self.root.join("pkg/a.py");
+            self.watcher.process_modification(&file).await;
+        }
+
+        async fn has_symbol(&self, name: &str) -> bool {
+            let facade = self.watcher.facade.read().await;
+            !facade.find_symbols_by_name(name, None).is_empty()
+        }
+
+        async fn assert_nothing_indexed_from_the_link(&self) {
+            assert!(
+                !self.has_symbol("outside_marker").await,
+                "the outside file must not be indexed"
+            );
+            assert!(
+                !self.has_symbol("inside_marker").await,
+                "the rows of the replaced file must be dropped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_replaced_by_symlink_drops_rows_and_is_not_followed() {
+        let mut fixture = link_fixture(false).await;
+        assert!(fixture.has_symbol("inside_marker").await);
+
+        fixture.replace_file_with_outside_link();
+        fixture.modified().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_parent_dir_replaced_by_symlink_is_not_followed() {
+        let mut fixture = link_fixture(false).await;
+
+        fixture.replace_parent_with_outside_link();
+        fixture.modified().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_followed_links_refuse_a_replacement_leaving_the_workspace() {
+        let mut fixture = link_fixture(true).await;
+
+        fixture.replace_file_with_outside_link();
+        fixture.modified().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_followed_links_refuse_a_parent_dir_leaving_the_workspace() {
+        let mut fixture = link_fixture(true).await;
+
+        fixture.replace_parent_with_outside_link();
+        fixture.modified().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    /// An indexed root outside the workspace is keyed by absolute path, so a
+    /// removal that canonicalizes through the new link would miss its rows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlink_replacement_outside_the_workspace_root_drops_rows() {
+        let workspace = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = workspace.path().canonicalize().unwrap();
+        let root = library.path().canonicalize().unwrap();
+        let file = root.join("a.py");
+        std::fs::write(&file, "def inside_marker():\n    pass\n").unwrap();
+        std::fs::write(
+            outside.path().join("a.py"),
+            "def outside_marker():\n    pass\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            index_path: dir.join("index"),
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        };
+        settings.add_indexed_path(root.clone()).unwrap();
+        let mut facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        facade.index_directory(&root, false).unwrap();
+        let facade = Arc::new(RwLock::new(facade));
+        let handler = CodeFileHandler::new(Arc::clone(&facade), dir.clone());
+        handler.init_cache().await;
+        let mut watcher = UnifiedWatcher::builder()
+            .handler(handler)
+            .broadcaster(Arc::new(NotificationBroadcaster::new(16)))
+            .indexer(Arc::clone(&facade))
+            .workspace_root(dir)
+            .build()
+            .unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("a.py"), &file).unwrap();
+        watcher.process_modification(&file).await;
+
+        let facade = facade.read().await;
+        assert!(
+            facade
+                .find_symbols_by_name("outside_marker", None)
+                .is_empty()
+        );
+        assert!(
+            facade
+                .find_symbols_by_name("inside_marker", None)
+                .is_empty()
+        );
+    }
+
+    /// Replay skips the handlers, so a journaled reindex of a path that has
+    /// since become a symlink must be turned into a removal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_journal_replay_does_not_index_through_a_symlink() {
+        let mut fixture = link_fixture(false).await;
+        let index_path = fixture
+            .watcher
+            .facade
+            .read()
+            .await
+            .settings()
+            .index_path
+            .clone();
+        {
+            let facade = fixture.watcher.facade.read().await;
+            crate::storage::IndexPersistence::new(index_path)
+                .save_facade(&facade)
+                .unwrap();
+            let marker = facade
+                .index_layout()
+                .complete_marker(facade.generation_id());
+            assert!(marker.exists(), "replay needs a COMPLETE marker");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        fixture.replace_file_with_outside_link();
+        fixture
+            .watcher
+            .record_replay(PathBuf::from("root/pkg/a.py"), ReplayKind::Reindex, false);
+        fixture.watcher.served_generation = None;
+
+        fixture.watcher.replay_journal_for_new_generation().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlink_replacement_without_workspace_root_drops_rows() {
+        let mut fixture = link_fixture_with(false, false).await;
+        assert!(fixture.has_symbol("inside_marker").await);
+
+        fixture.replace_file_with_outside_link();
+        fixture.modified().await;
+
+        fixture.assert_nothing_indexed_from_the_link().await;
+    }
+
+    /// A bare relative file name has an empty parent, which cannot stand in
+    /// for the containment root.
+    #[tokio::test]
+    async fn test_replay_of_a_bare_file_name_without_workspace_root_reindexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings {
+            index_path: dir.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        settings.indexing.follow_links = true;
+        let facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        let watcher = UnifiedWatcher::builder()
+            .broadcaster(Arc::new(NotificationBroadcaster::new(16)))
+            .indexer(Arc::new(RwLock::new(facade)))
+            .workspace_root(dir.path().to_path_buf())
+            .build()
+            .unwrap();
+
+        // Cargo runs tests from the package root, so this file exists.
+        let action = watcher
+            .replay_action(ReplayEntry {
+                path: PathBuf::from("Cargo.toml"),
+                kind: ReplayKind::Reindex,
+                created: false,
+                at: std::time::SystemTime::now(),
+            })
+            .await;
+
+        assert!(
+            matches!(action, Some(WatchAction::ReindexCode { .. })),
+            "got {action:?}"
+        );
     }
 }

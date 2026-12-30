@@ -41,6 +41,7 @@ how, see the commit history.
   - [`ignore_patterns` now excludes files during indexing](#ignore_patterns-now-excludes-files-during-indexing)
   - [Indexing no longer depends on the working directory](#indexing-no-longer-depends-on-the-working-directory)
   - [Workspace lookup stops at the repository boundary](#workspace-lookup-stops-at-the-repository-boundary)
+  - [Symlinks and `follow_links`](#symlinks-and-follow_links)
   - [Document collection controls (`search_documents`)](#document-collection-controls-search_documents)
   - [MCP tool enhancements for agent workflows](#mcp-tool-enhancements-for-agent-workflows)
 - [Identifying the fork](#identifying-the-fork)
@@ -940,6 +941,40 @@ Look for `~/.codanna/settings.toml`. If you did not create it on purpose, delete
 that file (not the `~/.codanna/` directory, which holds global data). The fix
 does not delete it for you, and non-Git directories under your home directory
 still inherit it.
+
+## Symlinks and `follow_links`
+
+`[indexing] follow_links` governs two things: the directory walks of code
+indexing (`index <dir>`, `reindex`, and the syncs `serve` runs) and the file
+watcher of `serve --watch`.
+
+With the default `follow_links = false`, neither follows a symlink found
+inside an indexed directory: symlinked directories are not descended into, and symlinked files
+are skipped, wherever they point. When the watcher sees an indexed file that has
+become a symlink, or now sits behind a symlinked parent directory, it drops that
+file's symbols. **Behaviour change:** symlinked files used to be indexed,
+including ones pointing outside the workspace.
+
+With `follow_links = true`, symlinks are followed only when their target is
+inside `workspace_root`, or inside the walked directory when no
+`workspace_root` is set. If `workspace_root` is set but cannot be resolved (for
+example, the workspace was moved), directory indexing and `reindex` stop with an
+error, and the watcher logs an error and indexes nothing. Indexing a single file
+by name still succeeds. Set `workspace_root` to the workspace's current path, or
+set `follow_links = false`.
+
+Two things follow symlinks regardless of this setting:
+
+- A path you name yourself, such as `codanna index <link>` or a `reindex` path
+  that is a link.
+- `documents` collection walks, which index symlinked files (they do not descend
+  into symlinked directories).
+
+An indexing run drops the symlinked files an earlier version found inside an
+indexed directory. Rows stored under a path outside the workspace, which the
+watcher could write when a file was replaced by a symlink, are not dropped that
+way. `codanna index --force` rebuilds from the configured roots and clears them,
+provided those roots still hold at least one indexable file.
 
 ## Document collection controls (`search_documents`)
 

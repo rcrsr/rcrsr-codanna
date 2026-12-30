@@ -34,6 +34,8 @@ pub struct CodeFileHandler {
 struct Eligibility {
     extensions: HashSet<String>,
     roots: Vec<PathBuf>,
+    /// `settings.workspace_root`: the prefix the index strips from its keys.
+    key_root: Option<PathBuf>,
 }
 
 impl CodeFileHandler {
@@ -58,6 +60,7 @@ impl CodeFileHandler {
 
         let settings = facade.settings();
         let roots = settings.indexed_paths_cache.clone();
+        let key_root = settings.workspace_root.clone();
         let extensions: HashSet<String> = {
             let registry = crate::parsing::get_registry();
             match registry.lock() {
@@ -73,7 +76,11 @@ impl CodeFileHandler {
         *cache = paths;
         drop(cache);
         let mut elig = self.eligibility.write().await;
-        *elig = Eligibility { extensions, roots };
+        *elig = Eligibility {
+            extensions,
+            roots,
+            key_root,
+        };
     }
 
     /// Cheap gates for a path the index does not know yet: registered
@@ -111,11 +118,15 @@ impl CodeFileHandler {
         }
     }
 
-    /// Convert an absolute path to relative for the indexer.
-    fn to_relative(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.workspace_root)
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|_| path.to_path_buf())
+    /// The form of an absolute event path that the index stores it under:
+    /// relative to `settings.workspace_root`, or unchanged without one. The
+    /// handler's own root (the current directory when none is configured)
+    /// must not be stripped then, or removals match no rows.
+    async fn to_stored_key(&self, path: &Path) -> PathBuf {
+        match self.eligibility.read().await.key_root.as_deref() {
+            Some(root) => path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+            None => path.to_path_buf(),
+        }
     }
 }
 
@@ -162,6 +173,24 @@ impl WatchHandler for CodeFileHandler {
 
     async fn on_modify(&self, path: &Path) -> Result<WatchAction, WatchError> {
         let known = self.cached_paths.read().await.contains(path);
+        // Known paths skip discovery below, so the walk's symlink rules are
+        // applied here: indexing would otherwise read through the link.
+        let admitted = self
+            .facade
+            .read()
+            .await
+            .admits_watched_path(path)
+            .map_err(|e| WatchError::HandlerFailed {
+                handler: self.name().to_string(),
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        if !admitted {
+            if !known {
+                return Ok(WatchAction::None);
+            }
+            return self.on_delete(path).await;
+        }
         if !known {
             // Created file: matches() only ran the cheap gates. Hold the
             // exact line here -- reindex only what the index walk itself
@@ -189,7 +218,7 @@ impl WatchHandler for CodeFileHandler {
             self.cached_paths.write().await.insert(path.to_path_buf());
         }
         Ok(WatchAction::ReindexCode {
-            path: self.to_relative(path),
+            path: self.to_stored_key(path).await,
             created: !known,
         })
     }
@@ -202,7 +231,7 @@ impl WatchHandler for CodeFileHandler {
         }
 
         Ok(WatchAction::RemoveCode {
-            path: self.to_relative(path),
+            path: self.to_stored_key(path).await,
         })
     }
 
@@ -292,6 +321,62 @@ mod tests {
         assert!(
             matches!(action, WatchAction::None),
             "gitignored created file must be refused, got {action:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn follow_links_handler(dir: &Path, workspace_root: PathBuf) -> CodeFileHandler {
+        let mut settings = Settings {
+            index_path: dir.join("index"),
+            workspace_root: Some(workspace_root),
+            ..Default::default()
+        };
+        settings.indexing.follow_links = true;
+        settings
+            .add_indexed_path(dir.join("root"))
+            .expect("register indexed path");
+        let facade = IndexFacade::new(Arc::new(settings)).unwrap();
+        let handler = CodeFileHandler::new(Arc::new(RwLock::new(facade)), dir.to_path_buf());
+        handler.init_cache().await;
+        handler
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_followed_link_inside_the_workspace_still_reindexes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.join("target.py"), "def a():\n    pass\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("target.py"), root.join("a.py")).unwrap();
+        let handler = follow_links_handler(&dir, dir.clone()).await;
+        handler.cached_paths.write().await.insert(root.join("a.py"));
+
+        let action = handler.on_modify(&root.join("a.py")).await.unwrap();
+
+        assert!(
+            matches!(action, WatchAction::ReindexCode { .. }),
+            "got {action:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unresolvable_containment_root_indexes_no_known_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def a():\n    pass\n").unwrap();
+        let handler = follow_links_handler(&dir, dir.join("moved-workspace")).await;
+        handler.cached_paths.write().await.insert(root.join("a.py"));
+
+        let result = handler.on_modify(&root.join("a.py")).await;
+
+        assert!(
+            matches!(result, Err(WatchError::HandlerFailed { .. })),
+            "got {result:?}"
         );
     }
 }
