@@ -834,7 +834,8 @@ impl UnifiedWatcher {
         // drop it without this check. FSEvents' rescan names the directory
         // whose events were dropped; under recursive roots that may be one
         // outside the watch set (`target`, index storage), where nothing
-        // indexed was lost. The settings directory is admitted only so its
+        // indexed was lost; the loop below has discovery look for new files
+        // there. The settings directory is admitted only so its
         // tracked file is seen, so it does not count by itself; admitted
         // directories below it do.
         if event.need_rescan()
@@ -871,6 +872,7 @@ impl UnifiedWatcher {
         // across the partial move and makes the per-path composition below
         // explicit rather than relying on field-by-field partial-move rules.
         let kind = event.kind;
+        let discover_rescanned = event.need_rescan() && self.refresh_on_overflow;
 
         for path in event.paths {
             crate::trace_event!(
@@ -882,6 +884,18 @@ impl UnifiedWatcher {
             );
             if self.recursive_roots {
                 if !self.admits(&path) {
+                    // The events that would have admitted this directory may
+                    // be the ones that were dropped. Discovery applies the
+                    // ignore rules, so an excluded directory adds nothing.
+                    let settings_dir = std::ffi::OsStr::new(crate::init::local_dir_name());
+                    if discover_rescanned
+                        && path.is_dir()
+                        && !path.iter().any(|component| component == settings_dir)
+                        && self.handler_roots.iter().any(|r| path.starts_with(r))
+                    {
+                        self.dir_debouncer.record(path);
+                        continue;
+                    }
                     crate::trace_event!(
                         "watcher",
                         "gated",
@@ -1055,15 +1069,40 @@ impl UnifiedWatcher {
                         // canonical path reveals.
                         if !root_owned.starts_with(&index_root) {
                             let follow_links = settings.indexing.follow_links;
-                            let outside_index = |path: &PathBuf| {
-                                !path.starts_with(&index_root)
-                                    && !(follow_links
-                                        && path.canonicalize().is_ok_and(|canonical| {
-                                            canonical.starts_with(&index_root)
-                                        }))
+                            let resolves_inside = |path: &Path| {
+                                path.canonicalize()
+                                    .is_ok_and(|canonical| canonical.starts_with(&index_root))
                             };
-                            dirs.retain(outside_index);
-                            files.retain(outside_index);
+                            dirs.retain(|dir| {
+                                !dir.starts_with(&index_root)
+                                    && !(follow_links && resolves_inside(dir))
+                            });
+                            // Files share their directory's answer unless they
+                            // are links themselves, so each directory is
+                            // resolved once rather than once per file.
+                            let mut parents: std::collections::HashMap<PathBuf, bool> =
+                                std::collections::HashMap::new();
+                            files.retain(|file| {
+                                if file.starts_with(&index_root) {
+                                    return false;
+                                }
+                                if !follow_links {
+                                    return true;
+                                }
+                                let Some(parent) = file.parent().filter(|_| !file.is_symlink())
+                                else {
+                                    return !resolves_inside(file);
+                                };
+                                let inside = match parents.get(parent) {
+                                    Some(inside) => *inside,
+                                    None => {
+                                        let inside = resolves_inside(parent);
+                                        parents.insert(parent.to_path_buf(), inside);
+                                        inside
+                                    }
+                                };
+                                !inside
+                            });
                         }
                         (dirs, files)
                     },
@@ -1199,6 +1238,91 @@ impl UnifiedWatcher {
         }
     }
 
+    /// Run the incremental batch lane over `roots` and return how many of
+    /// them synced. Failures are logged here.
+    async fn batch_sync(&self, roots: &[PathBuf]) -> usize {
+        let mut synced = 0;
+        // Off-reactor via spawn_blocking; guard still held during sync.
+        // Resolution defers across the covered roots so a burst whose
+        // importing and imported files land in different roots binds
+        // its cross-root edges regardless of loop order.
+        let facade = Arc::clone(&self.facade);
+        let roots_owned = roots.to_vec();
+        let (results, resolve_result) = tokio::task::spawn_blocking(move || {
+            let mut indexer = facade.blocking_write();
+            let mut pending = crate::indexing::pipeline::PendingResolution::default();
+            let mut results = Vec::with_capacity(roots_owned.len());
+            for root in &roots_owned {
+                crate::log_event!(
+                    "watcher",
+                    "batch sync",
+                    "{}",
+                    crate::parsing::paths::render_absolute_path(root).display()
+                );
+                results.push(indexer.index_directory_deferred(root, false, &mut pending));
+            }
+            let resolve_result = indexer.resolve_deferred(&pending);
+            (results, resolve_result)
+        })
+        .await
+        .expect("index_directory spawn_blocking task must not panic");
+
+        for result in results {
+            match result {
+                Ok(stats) => {
+                    synced += 1;
+                    crate::log_event!(
+                        "watcher",
+                        "batch synced",
+                        "{} indexed, {} removed",
+                        stats.files_indexed,
+                        stats.files_removed
+                    );
+                }
+                Err(e) if is_writer_lock_contention(&e) => {
+                    tracing::info!(
+                        "[watcher] batch sync skipped: another serve process holds the index writer; hot-reload converges"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!("[watcher] batch sync failed: {e}");
+                }
+            }
+        }
+
+        match resolve_result {
+            Ok(()) => {}
+            // Contention first: a `WriterUnavailable` carrying the
+            // lockfile text is the benign multi-serve case, not a
+            // failed writer start.
+            Err(e) if is_writer_lock_contention(&e) => {
+                tracing::info!(
+                    "[watcher] batch sync resolution skipped: another serve process holds the index writer; hot-reload converges"
+                );
+            }
+            Err(e) if e.is_writer_unavailable() => {
+                tracing::error!(
+                    "[watcher] batch sync resolution failed: index writer could not start: {e}; run 'codanna index --force' to re-derive edges under {}",
+                    render_roots(roots)
+                );
+            }
+            Err(e) => {
+                tracing::error!("[watcher] batch sync resolution failed: {e}");
+            }
+        }
+
+        synced
+    }
+
+    /// Keep the index stale when a change could not be applied while a
+    /// catch-up is in flight. Such a change is not journaled, and the walk
+    /// may already have passed the file, so only another run picks it up.
+    fn note_unlanded_change(&mut self) {
+        if self.catch_up_task.is_some() {
+            self.mark_stale();
+        }
+    }
+
     /// Process one settled burst that contains removal observations.
     ///
     /// Roots owned by a batch-sync-covered handler run the shared batch
@@ -1219,79 +1343,16 @@ impl UnifiedWatcher {
             }
         }
 
-        let mut any_ok = false;
-        if !roots.is_empty() {
-            // Off-reactor via spawn_blocking; guard still held during sync.
-            // Resolution defers across the covered roots so a burst whose
-            // importing and imported files land in different roots binds
-            // its cross-root edges regardless of loop order.
-            let facade = Arc::clone(&self.facade);
-            let roots_owned = roots.clone();
-            let (results, resolve_result) = tokio::task::spawn_blocking(move || {
-                let mut indexer = facade.blocking_write();
-                let mut pending = crate::indexing::pipeline::PendingResolution::default();
-                let mut results = Vec::with_capacity(roots_owned.len());
-                for root in &roots_owned {
-                    crate::log_event!(
-                        "watcher",
-                        "batch sync",
-                        "{}",
-                        crate::parsing::paths::render_absolute_path(root).display()
-                    );
-                    results.push(indexer.index_directory_deferred(root, false, &mut pending));
-                }
-                let resolve_result = indexer.resolve_deferred(&pending);
-                (results, resolve_result)
-            })
-            .await
-            .expect("index_directory spawn_blocking task must not panic");
-
-            for result in results {
-                match result {
-                    Ok(stats) => {
-                        any_ok = true;
-                        crate::log_event!(
-                            "watcher",
-                            "batch synced",
-                            "{} indexed, {} removed",
-                            stats.files_indexed,
-                            stats.files_removed
-                        );
-                    }
-                    Err(e) if is_writer_lock_contention(&e) => {
-                        tracing::info!(
-                            "[watcher] batch sync skipped: another serve process holds the index writer; hot-reload converges"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!("[watcher] batch sync failed: {e}");
-                    }
-                }
-            }
-
-            match resolve_result {
-                Ok(()) => {}
-                // Contention first: a `WriterUnavailable` carrying the
-                // lockfile text is the benign multi-serve case, not a
-                // failed writer start.
-                Err(e) if is_writer_lock_contention(&e) => {
-                    tracing::info!(
-                        "[watcher] batch sync resolution skipped: another serve process holds the index writer; hot-reload converges"
-                    );
-                }
-                Err(e) if e.is_writer_unavailable() => {
-                    tracing::error!(
-                        "[watcher] batch sync resolution failed: index writer could not start: {e}; run 'codanna index --force' to re-derive edges under {}",
-                        render_roots(&roots)
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("[watcher] batch sync resolution failed: {e}");
-                }
-            }
+        let synced = if roots.is_empty() {
+            0
+        } else {
+            self.batch_sync(&roots).await
+        };
+        if synced < roots.len() {
+            self.note_unlanded_change();
         }
 
-        if any_ok {
+        if synced > 0 {
             // The batch sync drives these paths directly (index_directory_deferred),
             // never through `execute_action`'s per-file ReindexCode/RemoveCode
             // arms, so their journal entries must be recorded here -- the
@@ -1414,7 +1475,7 @@ impl UnifiedWatcher {
                                 IndexingResult::Indexed(_) => {
                                     ReindexActionOutcome::Indexed { path }
                                 }
-                                IndexingResult::Cached(_) => ReindexActionOutcome::Cached,
+                                IndexingResult::Cached(_) => ReindexActionOutcome::Cached { path },
                             }
                         }
                         Err(e) if is_writer_lock_contention(&e) => ReindexActionOutcome::Contention,
@@ -1438,16 +1499,23 @@ impl UnifiedWatcher {
                         self.broadcaster.send(event);
                         self.record_replay(path, ReplayKind::Reindex, created);
                     }
-                    ReindexActionOutcome::Cached => {
+                    ReindexActionOutcome::Cached { path } => {
                         crate::debug_event!(handler_name, "unchanged (hash match)");
+                        // An in-flight walk may have read a content that has
+                        // since been reverted to what is indexed here.
+                        if self.catch_up_task.is_some() {
+                            self.record_replay(path, ReplayKind::Reindex, false);
+                        }
                     }
                     ReindexActionOutcome::Contention => {
                         tracing::info!(
                             "[{handler_name}] reindex skipped: another serve process holds the index writer; hot-reload converges"
                         );
+                        self.note_unlanded_change();
                     }
                     ReindexActionOutcome::Failed(e) => {
                         tracing::error!("[{handler_name}] reindex failed: {e}");
+                        self.note_unlanded_change();
                     }
                 }
             }
@@ -1479,9 +1547,11 @@ impl UnifiedWatcher {
                         tracing::info!(
                             "[{handler_name}] remove skipped: another serve process holds the index writer; hot-reload converges"
                         );
+                        self.note_unlanded_change();
                     }
                     Err(e) => {
                         tracing::error!("[{handler_name}] failed to remove: {e}");
+                        self.note_unlanded_change();
                     }
                 }
             }
@@ -1743,11 +1813,40 @@ impl UnifiedWatcher {
         // `execute_action` needs `&mut self` (it may itself journal a fresh
         // entry for the replayed action), which would conflict with an
         // outstanding immutable borrow of `self.journal`.
-        let entries = std::mem::take(&mut self.journal);
-        for entry in entries {
-            if !needs_replay(entry.at, generation_started_at) {
-                continue;
+        let mut entries = std::mem::take(&mut self.journal);
+        entries.retain(|entry| needs_replay(entry.at, generation_started_at));
+
+        // A removal wave journals the observed paths: absolute, and possibly
+        // directories, so they do not name stored rows. Re-derive their roots
+        // from disk instead, as the wave itself did.
+        let mut removal_roots: Vec<PathBuf> = Vec::new();
+        entries.retain(|entry| {
+            if !matches!(entry.kind, ReplayKind::Remove) {
+                return true;
             }
+            let Some(root) = self
+                .batch_sync_roots
+                .iter()
+                .find(|root| entry.path.starts_with(root))
+            else {
+                return true;
+            };
+            if !removal_roots.contains(root) {
+                removal_roots.push(root.clone());
+            }
+            false
+        });
+        if !removal_roots.is_empty() {
+            let synced = self.batch_sync(&removal_roots).await;
+            if synced < removal_roots.len() {
+                self.mark_stale();
+            }
+            if synced > 0 {
+                self.broadcaster.send(FileChangeEvent::IndexReloaded);
+            }
+        }
+
+        for entry in entries {
             let Some(action) = self.replay_action(entry).await else {
                 continue;
             };
@@ -2335,7 +2434,7 @@ enum ReindexActionOutcome {
     /// `index_file` produced a new/changed index entry.
     Indexed { path: PathBuf },
     /// `index_file` found the file unchanged (hash match).
-    Cached,
+    Cached { path: PathBuf },
     /// Another serve process holds the writer lock; hot-reload converges.
     Contention,
     /// A genuine indexing failure.
@@ -3006,7 +3105,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_up_clears_stale_after_its_own_index_writes() {
+    async fn test_catch_up_clears_stale_after_its_own_index_writes() {
         let tempdir = tempfile::tempdir().unwrap();
         let (mut watcher, root) = recursive_watcher(&tempdir);
 
@@ -3017,7 +3116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_up_clears_stale_after_an_ordinary_source_edit() {
+    async fn test_catch_up_clears_stale_after_an_ordinary_source_edit() {
         let tempdir = tempfile::tempdir().unwrap();
         let (mut watcher, root) = recursive_watcher(&tempdir);
 
@@ -3029,7 +3128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_up_stays_stale_after_a_rescan_during_the_walk() {
+    async fn test_catch_up_stays_stale_after_a_rescan_during_the_walk() {
         let tempdir = tempfile::tempdir().unwrap();
         let (mut watcher, _root) = recursive_watcher(&tempdir);
 
@@ -3039,7 +3138,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rescan_outside_the_watch_set_does_not_mark_stale() {
+    async fn test_rescan_outside_the_watch_set_does_not_mark_stale() {
         let tempdir = tempfile::tempdir().unwrap();
         let (mut watcher, root) = recursive_watcher(&tempdir);
 
@@ -3053,7 +3152,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rescan_covering_admitted_directories_marks_stale() {
+    async fn test_rescan_of_an_unadmitted_source_directory_is_discovered() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+        watcher.handler_roots = vec![root.clone()];
+        std::fs::create_dir_all(root.join("lib/deep")).unwrap();
+        std::fs::write(root.join("lib/deep/a.rs"), "fn a() {}").unwrap();
+
+        watcher
+            .handle_event(rescan_event().add_path(root.join("lib/deep")))
+            .await;
+        watcher.process_pending_created_dirs().await;
+
+        assert!(watcher.admitted_dirs.contains(&root.join("lib/deep")));
+        assert!(watcher.debouncer.has_pending(), "its file must be queued");
+    }
+
+    #[tokio::test]
+    async fn test_unlanded_change_keeps_the_index_stale_only_during_a_catch_up() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut watcher = test_watcher(&tempdir);
+
+        watcher.note_unlanded_change();
+        assert!(!watcher.stale);
+
+        watcher.catch_up_task = Some(tokio::spawn(async { Ok(dummy_outcome()) }));
+        watcher.note_unlanded_change();
+        assert!(watcher.stale);
+    }
+
+    #[tokio::test]
+    async fn test_rescan_covering_admitted_directories_marks_stale() {
         let tempdir = tempfile::tempdir().unwrap();
         let (mut watcher, root) = recursive_watcher(&tempdir);
         let ancestor = root.parent().unwrap().to_path_buf();
@@ -3546,7 +3675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_catch_up_success_clears_stale_when_only_stale_since_is_newer() {
+    async fn test_handle_catch_up_success_clears_stale_when_only_stale_since_is_newer() {
         let tempdir = tempfile::tempdir().unwrap();
         let mut watcher = test_watcher(&tempdir);
 
@@ -6002,6 +6131,40 @@ mod tests_v013 {
                 .find_symbols_by_name("inside_marker", None)
                 .is_empty()
         );
+    }
+
+    /// A removal wave journals observed paths, which are absolute and may be
+    /// directories, while rows are stored relative to the workspace root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_replayed_removals_drop_the_symbols_of_files_and_directories() {
+        for removed in ["pkg/a.py", "pkg"] {
+            let mut fixture = link_fixture(false).await;
+            fixture.watcher.batch_sync_roots = vec![fixture.root.clone()];
+            {
+                let facade = fixture.watcher.facade.read().await;
+                let index_path = facade.settings().index_path.clone();
+                crate::storage::IndexPersistence::new(index_path)
+                    .save_facade(&facade)
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::fs::remove_dir_all(fixture.root.join("pkg")).unwrap();
+            fixture
+                .watcher
+                .record_replay(fixture.root.join(removed), ReplayKind::Remove, false);
+            fixture.watcher.served_generation = None;
+
+            fixture.watcher.replay_journal_for_new_generation().await;
+
+            let facade = fixture.watcher.facade.read().await;
+            assert!(
+                facade
+                    .find_symbols_by_name("inside_marker", None)
+                    .is_empty(),
+                "replayed removal of {removed} must drop its symbols"
+            );
+        }
     }
 
     /// Replay skips the handlers, so a journaled reindex of a path that has

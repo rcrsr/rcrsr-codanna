@@ -19,7 +19,7 @@ pub mod id;
 pub mod layout;
 pub mod markers;
 
-pub use gc::{GcSummary, RetentionPolicy, gc, gc_logged};
+pub use gc::{GcSummary, RetentionPolicy, gc, gc_logged, spawn_startup_gc};
 pub use id::GenerationId;
 pub(crate) use layout::lock_exclusive;
 pub use layout::{

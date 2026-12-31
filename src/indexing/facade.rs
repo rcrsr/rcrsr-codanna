@@ -2802,6 +2802,15 @@ pub(crate) async fn reindex_locked(
     // Either way, the owned write guard is moved into `spawn_blocking`
     // since both `snapshot_reindex_handles` (`ensure_embedding_pool`) and
     // `open_build` (hardlink clone, disk-space preflight) can block.
+    //
+    // Repairing a missing or damaged `current` can wait for another
+    // process's GC or publish, so do it before taking the write lock.
+    if paths_is_none {
+        let index_root = facade.read().await.index_layout().root().to_path_buf();
+        tokio::task::spawn_blocking(move || IndexPersistence::new(index_root).exists())
+            .await
+            .map_err(map_reindex_join_error)?;
+    }
     let owned_guard = Arc::clone(facade).write_owned().await;
     let (handles, build) = tokio::task::spawn_blocking(
         move || -> FacadeResult<(ReindexHandles, Option<BuildFacade>)> {

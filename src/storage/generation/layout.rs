@@ -165,8 +165,9 @@ impl IndexLayout {
             Some(id) => Ok(Some(id)),
             None => {
                 tracing::warn!(
-                    "[generation] ignoring malformed current pointer at {}: {trimmed:?}",
-                    path.display()
+                    "[generation] ignoring malformed current pointer at {} ({} bytes)",
+                    path.display(),
+                    trimmed.len()
                 );
                 Ok(None)
             }
@@ -189,7 +190,19 @@ impl IndexLayout {
         let tmp_path = self.current_tmp_file();
         let final_path = self.current_file();
 
-        let mut file = fs::File::create(&tmp_path).map_err(|e| IndexError::FileWrite {
+        // `create_new` never follows a symlink, so a planted `current.tmp`
+        // cannot redirect this write; a leftover from a crash is cleared first.
+        match fs::remove_file(&tmp_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(IndexError::FileWrite {
+                    path: tmp_path,
+                    source,
+                });
+            }
+        }
+        let mut file = fs::File::create_new(&tmp_path).map_err(|e| IndexError::FileWrite {
             path: tmp_path.clone(),
             source: e,
         })?;

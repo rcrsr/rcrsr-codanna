@@ -512,8 +512,8 @@ impl SimpleSemanticSearch {
     /// Save embeddings to disk using the efficient vector storage
     ///
     /// Does nothing when `path` already holds exactly the in-memory state
-    /// (loaded from or last saved there, unchanged since) and its vector and
-    /// metadata files still exist. Every file is replaced by rename, never
+    /// (loaded from or last saved there, unchanged since) and its vector,
+    /// metadata and language files still exist. Every file is replaced by rename, never
     /// written in place, so a file hardlinked into another generation keeps
     /// its bytes.
     ///
@@ -526,6 +526,7 @@ impl SimpleSemanticSearch {
         if self.saved_dir.as_deref() == Some(path)
             && path.join("segment_0.vec").is_file()
             && path.join("metadata.json").is_file()
+            && path.join("languages.json").is_file()
         {
             return Ok(());
         }
@@ -1077,7 +1078,7 @@ mod tests {
         let loaded = SimpleSemanticSearch::load_remote(other.path()).unwrap();
         assert_eq!(loaded.embedding_count(), 2);
 
-        for name in ["segment_0.vec", "metadata.json"] {
+        for name in ["segment_0.vec", "metadata.json", "languages.json"] {
             std::fs::remove_file(other.path().join(name)).unwrap();
             search.save(other.path()).unwrap();
             assert!(other.path().join(name).is_file(), "{name} not restored");

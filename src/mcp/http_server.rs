@@ -255,10 +255,9 @@ pub async fn serve_http(config: crate::Settings, watch: bool, bind: String) -> a
 
     // Startup GC: reclaim stale generations left behind by a prior run, once
     // per process start, before the watcher (if any) starts below.
-    let _ = crate::storage::generation::gc_logged(
-        facade.index_layout(),
+    crate::storage::generation::spawn_startup_gc(
+        facade.index_layout().clone(),
         facade.settings().indexing.previous_generation_retention(),
-        "startup",
     );
 
     let indexer = Arc::new(RwLock::new(facade));
@@ -274,7 +273,9 @@ pub async fn serve_http(config: crate::Settings, watch: bool, bind: String) -> a
     // do NOT reset this timestamp.
     let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(unix_now_secs()));
 
-    // Start index watcher if watch mode is enabled.
+    // Start the hot-reload watcher whenever the file watcher runs.
+    // Without it the file watcher would keep writing into a generation that
+    // another process has replaced, and that GC may since have deleted.
     //
     // The `JoinHandle` is kept (not discarded) so the caller can `.await` it
     // after cancelling `ct`. Unlike the unified watcher below,
@@ -287,7 +288,7 @@ pub async fn serve_http(config: crate::Settings, watch: bool, bind: String) -> a
     // task being silently dropped) before the process exits, but it is not
     // closing the same race the unified watcher's threading does.
     let mut hot_reload_handle: Option<tokio::task::JoinHandle<()>> = None;
-    if watch {
+    if watch || config.file_watch.enabled {
         let index_watcher_indexer = indexer.clone();
         let index_watcher_settings = Arc::new(config.clone());
         let index_watcher_broadcaster = broadcaster.clone();

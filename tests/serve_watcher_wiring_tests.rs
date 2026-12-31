@@ -41,14 +41,14 @@ const WATCHER_BUILDER_SITES: [&str; 3] = [
 /// checked with `contains` rather than an exact literal match.
 ///
 /// The third entry guards a second hand-maintained touch point: every site
-/// must call `gc_logged(..., "startup")` once after its first successful
+/// must call `spawn_startup_gc(...)` once after its first successful
 /// facade load (independent of whether the watcher below ends up starting),
 /// or that serve mode silently never reclaims stale generations left behind
 /// by a prior run at process start.
 const REQUIRED_SUBSTRINGS: [&str; 3] = [
     ".with_broadcaster(",
     ".cancellation_token(",
-    "gc_logged(\n        facade.index_layout(),\n        facade.settings().indexing.previous_generation_retention(),\n        \"startup\",\n    )",
+    "spawn_startup_gc(\n        facade.index_layout().clone(),\n        facade.settings().indexing.previous_generation_retention(),\n    )",
 ];
 
 #[test]
@@ -111,4 +111,30 @@ fn all_serve_builder_sites_wire_broadcaster_cancellation_token_and_startup_gc() 
         REQUIRED_SUBSTRINGS[1],
         REQUIRED_SUBSTRINGS[2]
     );
+}
+
+/// A server whose file watcher runs without hot-reload keeps writing into a
+/// generation that GC may already have deleted.
+#[test]
+fn test_all_serve_sites_start_hot_reload_with_the_file_watcher() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    for relative_path in WATCHER_BUILDER_SITES {
+        let contents = fs::read_to_string(manifest_dir.join(relative_path))
+            .unwrap_or_else(|e| panic!("must be able to read {relative_path}: {e}"));
+        let (before, _) = contents
+            .split_once("HotReloadWatcher::new(")
+            .unwrap_or_else(|| panic!("{relative_path} must start a HotReloadWatcher"));
+        let condition = before
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with("if "))
+            .unwrap_or_default();
+
+        assert_eq!(
+            condition.trim(),
+            "if watch || config.file_watch.enabled {",
+            "{relative_path} must gate hot-reload like the file watcher"
+        );
+    }
 }

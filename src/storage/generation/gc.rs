@@ -144,6 +144,16 @@ pub fn gc_logged(
     result
 }
 
+/// Run the once-per-startup pass in the background, so a server that has
+/// many generations to delete still starts serving right away. Must be called
+/// from within a Tokio runtime.
+pub fn spawn_startup_gc(layout: IndexLayout, retention: RetentionPolicy) {
+    tokio::task::spawn_blocking(move || {
+        // `gc_logged` already reported any failure.
+        let _ = gc_logged(&layout, retention, "startup");
+    });
+}
+
 /// The actual collection pass, run while the GC lock is held.
 fn run(layout: &IndexLayout, retention: RetentionPolicy) -> IndexResult<GcSummary> {
     let mut summary = GcSummary::default();
@@ -164,6 +174,12 @@ fn run(layout: &IndexLayout, retention: RetentionPolicy) -> IndexResult<GcSummar
         .filter_map(|(id, _, _)| Building::live_parent(&layout.building_marker(id)))
         .collect();
 
+    // Without a valid current generation, one of the previous ones is what
+    // recovery will serve next, so none of them is expendable.
+    let has_current = generations
+        .iter()
+        .any(|(_, state, _)| *state == GenerationState::Current);
+
     let mut newest_previous: Vec<&GenerationId> = generations
         .iter()
         .filter(|(_, state, _)| *state == GenerationState::Previous)
@@ -178,7 +194,9 @@ fn run(layout: &IndexLayout, retention: RetentionPolicy) -> IndexResult<GcSummar
     for (id, state, age) in &generations {
         let should_delete = match state {
             GenerationState::Orphan => true,
-            GenerationState::Previous => *age > retention.max_age || over_cap.contains(id),
+            GenerationState::Previous => {
+                has_current && (*age > retention.max_age || over_cap.contains(id))
+            }
             GenerationState::Damaged => {
                 is_damaged_stale_enough_to_delete(layout, id, current_completed_at)
             }
@@ -519,6 +537,23 @@ mod tests {
             previous[2..].iter().collect::<Vec<_>>()
         );
         assert!(layout.gen_dir(&current).is_dir());
+    }
+
+    #[test]
+    fn test_gc_keeps_every_previous_generation_without_a_valid_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let (previous, _) =
+            write_previous_and_current(&layout, 5, Duration::from_secs(1), Duration::from_secs(1));
+        fs::write(layout.current_file(), "torn").expect("tear current");
+        let retention = RetentionPolicy {
+            max_age: Duration::ZERO,
+            max_previous: 0,
+        };
+
+        gc(&layout, retention).expect("gc run");
+
+        assert_eq!(surviving(&layout, &previous).len(), 5);
     }
 
     #[test]

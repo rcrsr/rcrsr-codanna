@@ -562,8 +562,8 @@ strictly read-only).
 
 The current generation is kept together with the newest previous generations,
 by creation time, as rollback targets; during a build there is also the
-`building` one. GC runs before every build, after every publish, once at server startup, and on
-`codanna index --gc` — never on a timer. It removes orphaned builds (a build
+`building` one. GC runs before every build, after every publish, once at server
+startup (in the background), and on `codanna index --gc` — never on a timer. It removes orphaned builds (a build
 whose process died), damaged generations once a newer one has been served, and
 it logs at `INFO` only when it actually removed something.
 
@@ -581,7 +581,18 @@ takes one of the counted places. Both keys are read when a process starts:
 restart any running server after changing them, or its GC passes keep the old
 limits.
 
-With the defaults there are at most 4 generation directories at rest (current
+While no valid current generation exists (a torn `current` file, or a damaged
+generation), GC deletes no `previous` generation, because recovery will pick one
+of them.
+
+GC does not know which generation a running server has loaded. A server whose
+file watcher runs (the default) also polls `current` and moves to a new
+generation within seconds, with or without `--watch`. With `[file_watch] enabled
+= false` and no `--watch`, a server stays on the generation it loaded, and
+publishes by other processes can get that one deleted: restart the server after
+re-indexing.
+
+With the defaults there are normally at most 4 generation directories at rest (current
 plus 3 previous) and normally at most 5 at peak (with a build in progress).
 This bound does not include `documents/`, and it can be exceeded by concurrent
 builders, by a GC pass skipped because another process holds `gc.lock`, by a
@@ -793,15 +804,17 @@ catch-up reindex automatically:
   root failed to index) counts as a failed attempt and broadcasts no reload.
 - After a successful catch-up, another one fires only if a new staleness signal
   arrived after that walk began: a backend overflow/rescan, a watch backend
-  error, or the watcher's own fallback when it cannot replay per-file edits
-  onto a new generation. Ordinary file events during the walk do not re-fire
-  it; they are handled per file. The index directory is never added to the
+  error, a file change the watcher failed to apply while the walk ran, or the
+  watcher's own fallback when it cannot replay edits onto a new generation.
+  Other file events during the walk do not re-fire it; they are applied
+  directly and replayed onto the new generation, deletions included. The index directory is never added to the
   watch set, even without an ignore rule or when a followed symlink points to
   it, and files found there are not queued for indexing. On macOS the recursive watch on the root still delivers its events, and
   the watcher discards them. If `index_path` is `.codanna` itself, that
   directory stays watched for `settings.toml`; its index files do not trigger a
   catch-up. On macOS, where the whole root is watched, a rescan that names only
-  directories outside the watched set is disregarded. A rescan naming only
+  directories outside the watched set starts no catch-up; the watcher only looks
+  for new, non-ignored files there. A rescan naming only
   `.codanna/` is disregarded unless watched directories lie below it. `target/`
   still needs an ignore rule.
 - If it loses the race to an in-flight `reindex` MCP call, that rejection is

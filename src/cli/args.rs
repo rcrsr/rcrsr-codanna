@@ -283,7 +283,10 @@ pub enum Commands {
     )]
     Serve {
         /// Watch index file for changes and auto-reload
-        #[arg(long, help = "Enable hot-reload when index changes")]
+        #[arg(
+            long,
+            help = "Watch files and hot-reload on index changes (already on unless [file_watch] enabled = false)"
+        )]
         watch: bool,
 
         /// Check interval in seconds (default: 5)
