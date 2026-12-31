@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0+rcrsr.15] - 2026-12-31
+
 ### Added
 
 - **`index --status` shows when a generation was last written and what deleting it would free:** new TOUCHED and UNSHARED columns, and `touched_seconds` and `unshared_bytes` in `--json`. TOUCHED is the newer of `index.meta`'s `last_modified` and the Tantivy commit time. UNSHARED counts only files no other generation hardlinks, so it does not sum to the total; it is `-` on non-Unix platforms. See RCRSR-README.md § Index generations. ([#101](https://github.com/rcrsr/rcrsr-codanna/issues/101), [#124](https://github.com/rcrsr/rcrsr-codanna/issues/124)) ([#126](https://github.com/rcrsr/rcrsr-codanna/pull/126))
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Behaviour change:** at most 3 previous generations are kept, in addition to the 24-hour age limit. The new `[indexing] previous_generation_max_count` key (default `3`, `0` keeps none) sets the limit. After upgrading, the next GC pass deletes previous generations beyond the newest 3, even ones younger than the age limit, which shortens the rollback window. Both retention keys are read when a process starts, so restart any running server after changing them. ([#124](https://github.com/rcrsr/rcrsr-codanna/issues/124)) ([#126](https://github.com/rcrsr/rcrsr-codanna/pull/126))
 - **Behaviour change:** `codanna serve` without `--watch` now hot-reloads an index published by another process whenever its file watcher runs, which is the default. It used to stay on the generation it had loaded, which garbage collection could delete while the server kept writing to it. With `[file_watch] enabled = false` and no `--watch`, restart the server after re-indexing. ([#124](https://github.com/rcrsr/rcrsr-codanna/issues/124)) ([#126](https://github.com/rcrsr/rcrsr-codanna/pull/126))
+- **Fork version counter moves to `+rcrsr.15`** for the private additions above (the `index --status` TOUCHED and UNSHARED columns and the `[indexing] previous_generation_max_count` key). The upstream base stays v0.18.0. ([#126](https://github.com/rcrsr/rcrsr-codanna/pull/126))
 - **Development tooling:** The Conduct tooling configuration is upgraded, with no change to codanna's behavior. ([#122](https://github.com/rcrsr/rcrsr-codanna/pull/122))
 
 ### Fixed
