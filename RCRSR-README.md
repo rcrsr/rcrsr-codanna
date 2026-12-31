@@ -804,8 +804,8 @@ catch-up reindex automatically:
   root failed to index) counts as a failed attempt and broadcasts no reload.
 - After a successful catch-up, another one fires only if a new staleness signal
   arrived after that walk began: a backend overflow/rescan, a watch backend
-  error, a file change the watcher failed to apply while the walk ran, or the
-  watcher's own fallback when it cannot replay edits onto a new generation.
+  error, a file change that could not be applied while the walk ran (for example
+  because another process held the index writer), or the watcher's own fallback when it cannot replay edits onto a new generation.
   Other file events during the walk do not re-fire it; they are applied
   directly and replayed onto the new generation, deletions included. The index directory is never added to the
   watch set, even without an ignore rule or when a followed symlink points to

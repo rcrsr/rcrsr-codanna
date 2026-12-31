@@ -1132,11 +1132,11 @@ pub(crate) fn classify_generations(
 /// Returns an empty list (not an error) when `gen/` does not exist yet.
 pub fn list_generations(
     layout: &IndexLayout,
-) -> IndexResult<Vec<(GenerationId, GenerationState, u64, Duration)>> {
+) -> IndexResult<Vec<(GenerationId, GenerationState, GenerationDiskUsage, Duration)>> {
     classify_generations(layout)?
         .into_iter()
         .map(|(id, state, age)| {
-            let size = generation_size(layout, &id)?;
+            let size = generation_disk_usage(layout, &id)?;
             Ok((id, state, size, age))
         })
         .collect()
@@ -1148,27 +1148,59 @@ pub fn list_generations(
 /// build's free-space preflight) should use this instead of scanning
 /// [`list_generations`] for a matching id.
 pub fn generation_size(layout: &IndexLayout, id: &GenerationId) -> IndexResult<u64> {
-    dir_size(&layout.gen_dir(id))
+    generation_disk_usage(layout, id).map(|usage| usage.total)
 }
 
-/// Bytes in `id`'s files whose link count is 1, i.e. what deleting just this
-/// generation would free. Files hardlinked into another generation by
-/// [`clone_generation`] are excluded. `None` on non-unix platforms, where
-/// link counts are not available.
-pub fn generation_unshared_size(
+/// On-disk size of one generation's directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationDiskUsage {
+    /// Bytes in all its files.
+    pub total: u64,
+    /// Bytes in files whose link count is 1, i.e. what deleting just this
+    /// generation would free. Files hardlinked into another generation by
+    /// [`clone_generation`] are excluded. `None` on non-unix platforms, where
+    /// link counts are not available.
+    pub unshared: Option<u64>,
+}
+
+/// Measure `id`'s directory in one walk.
+pub fn generation_disk_usage(
     layout: &IndexLayout,
     id: &GenerationId,
-) -> IndexResult<Option<u64>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        sum_file_sizes(&layout.gen_dir(id), |metadata| metadata.nlink() == 1).map(Some)
+) -> IndexResult<GenerationDiskUsage> {
+    let dir = layout.gen_dir(id);
+    let mut total = 0u64;
+    let mut unshared = cfg!(unix).then_some(0u64);
+    for entry in walkdir::WalkDir::new(&dir) {
+        let entry = entry.map_err(|e| IndexError::FileRead {
+            path: dir.clone(),
+            source: std::io::Error::other(e),
+        })?;
+        if entry.file_type().is_file() {
+            let metadata = entry.metadata().map_err(|e| IndexError::FileRead {
+                path: entry.path().to_path_buf(),
+                source: std::io::Error::other(e),
+            })?;
+            total += metadata.len();
+            if let Some(unshared) = unshared.as_mut()
+                && is_unshared(&metadata)
+            {
+                *unshared += metadata.len();
+            }
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (layout, id);
-        Ok(None)
-    }
+    Ok(GenerationDiskUsage { total, unshared })
+}
+
+#[cfg(unix)]
+fn is_unshared(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn is_unshared(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 /// When `id` was last written: the newer of `index.meta`'s `last_modified`
@@ -1208,32 +1240,6 @@ fn generation_age(id: &GenerationId, now_millis: u64) -> Duration {
     let timestamp_hex = &id.as_str()[..13];
     let created_millis = u64::from_str_radix(timestamp_hex, 16).unwrap_or(now_millis);
     Duration::from_millis(now_millis.saturating_sub(created_millis))
-}
-
-/// Sum the size in bytes of every regular file under `dir`, recursively.
-fn dir_size(dir: &Path) -> IndexResult<u64> {
-    sum_file_sizes(dir, |_| true)
-}
-
-/// Sum the sizes of the regular files under `dir` that `include` accepts.
-fn sum_file_sizes(dir: &Path, include: impl Fn(&fs::Metadata) -> bool) -> IndexResult<u64> {
-    let mut total = 0u64;
-    for entry in walkdir::WalkDir::new(dir) {
-        let entry = entry.map_err(|e| IndexError::FileRead {
-            path: dir.to_path_buf(),
-            source: std::io::Error::other(e),
-        })?;
-        if entry.file_type().is_file() {
-            let metadata = entry.metadata().map_err(|e| IndexError::FileRead {
-                path: entry.path().to_path_buf(),
-                source: std::io::Error::other(e),
-            })?;
-            if include(&metadata) {
-                total += metadata.len();
-            }
-        }
-    }
-    Ok(total)
 }
 
 /// Fsync `dir` so a preceding rename into it is durable across a crash.
@@ -1656,7 +1662,10 @@ mod tests {
         let (listed_id, state, size, age) = &listed[0];
         assert_eq!(listed_id, &id);
         assert_eq!(*state, GenerationState::Current);
-        assert!(*size > 0, "on-disk size must include the written fixture");
+        assert!(
+            size.total > 0,
+            "on-disk size must include the written fixture"
+        );
         // The fixture was just written, so its age must be small.
         assert!(*age < Duration::from_secs(60));
     }
@@ -2279,7 +2288,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_generation_unshared_size_counts_only_singly_linked_files() {
+    fn test_generation_disk_usage_counts_only_singly_linked_files_as_unshared() {
         let dir = tempfile::tempdir().expect("tempdir");
         let layout = layout_in(&dir);
         let id = GenerationId::generate();
@@ -2290,22 +2299,19 @@ mod tests {
         fs::hard_link(tantivy.join("shared.store"), dir.path().join("other-link"))
             .expect("hard link");
 
-        let unshared = generation_unshared_size(&layout, &id).expect("unshared size");
+        let usage = generation_disk_usage(&layout, &id).expect("disk usage");
 
-        assert_eq!(unshared, Some(7));
+        assert_eq!(usage.total, 107);
+        assert_eq!(usage.unshared, Some(7));
     }
 
     #[test]
-    fn test_generation_unshared_size_reports_a_missing_generation() {
+    fn test_generation_disk_usage_reports_a_missing_generation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let layout = layout_in(&dir);
-        let result = generation_unshared_size(&layout, &GenerationId::generate());
+        let result = generation_disk_usage(&layout, &GenerationId::generate());
 
-        if cfg!(unix) {
-            assert!(matches!(result, Err(IndexError::FileRead { .. })));
-        } else {
-            assert!(matches!(result, Ok(None)));
-        }
+        assert!(matches!(result, Err(IndexError::FileRead { .. })));
     }
 
     #[test]

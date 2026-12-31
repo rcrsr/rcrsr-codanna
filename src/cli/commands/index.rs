@@ -414,7 +414,7 @@ impl GenerationStatus {
         layout: &IndexLayout,
         id: generation::GenerationId,
         state: GenerationState,
-        size_bytes: u64,
+        size: generation::GenerationDiskUsage,
         age: std::time::Duration,
     ) -> Self {
         // The recorded reason is diagnostic-only forensic text (see
@@ -427,18 +427,13 @@ impl GenerationStatus {
         // A future timestamp (clock skew) counts as just touched.
         let touched_seconds = generation::generation_touched_at(layout, &id)
             .map(|touched| touched.elapsed().map_or(0, |elapsed| elapsed.as_secs()));
-        let unshared_bytes =
-            generation::generation_unshared_size(layout, &id).unwrap_or_else(|e| {
-                tracing::warn!("unshared size unavailable for generation {id}: {e}");
-                None
-            });
         Self {
             id: id.to_string(),
             state: state_label(state),
             age_seconds: age.as_secs(),
-            size_bytes,
+            size_bytes: size.total,
             touched_seconds,
-            unshared_bytes,
+            unshared_bytes: size.unshared,
             error,
         }
     }
@@ -880,7 +875,10 @@ mod tests {
             &layout,
             id,
             GenerationState::Current,
-            0,
+            generation::GenerationDiskUsage {
+                total: 0,
+                unshared: None,
+            },
             std::time::Duration::ZERO,
         );
 
@@ -888,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn test_status_row_survives_a_failed_unshared_size_walk() {
+    fn test_status_row_shows_a_dash_for_an_unknown_unshared_size() {
         let temp = tempfile::TempDir::new().expect("create temp dir");
         let layout = IndexLayout::new(temp.path().to_path_buf());
         let id = GenerationId::generate();
@@ -898,7 +896,10 @@ mod tests {
             &layout,
             id,
             GenerationState::Previous,
-            1_024,
+            generation::GenerationDiskUsage {
+                total: 1_024,
+                unshared: None,
+            },
             std::time::Duration::from_secs(84_000),
         );
 

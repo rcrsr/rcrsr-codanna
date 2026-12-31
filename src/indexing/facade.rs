@@ -441,6 +441,15 @@ impl IndexFacade {
         broadcaster: Option<&crate::mcp::notifications::NotificationBroadcaster>,
     ) {
         let mut guard = shared.write().await;
+        // The hot-reload poll can load a just-published generation before its
+        // publisher gets here. That facade may have taken edits since, which
+        // `new` does not hold, so keep it.
+        if guard.generation_id() == new.generation_id() {
+            if let Some(broadcaster) = broadcaster {
+                broadcaster.send(crate::mcp::notifications::FileChangeEvent::IndexReloaded);
+            }
+            return;
+        }
         Self::swap_in_locked(&mut guard, new, broadcaster);
     }
 

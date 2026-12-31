@@ -173,6 +173,9 @@ pub struct UnifiedWatcher {
     /// selective replay. Consumed (reset to `false`) by the next
     /// [`Self::replay_journal_for_new_generation`] call.
     journal_overflowed: bool,
+    /// Set while journal entries are re-applied; see
+    /// [`Self::note_unlanded_change`].
+    replaying: bool,
     /// Watch topology. FSEvents stops delivering once one stream holds
     /// more than 4,096 paths, so on macOS roots register recursively and
     /// the directories under them do not register natively. Every other
@@ -890,8 +893,11 @@ impl UnifiedWatcher {
                     let settings_dir = std::ffi::OsStr::new(crate::init::local_dir_name());
                     if discover_rescanned
                         && path.is_dir()
-                        && !path.iter().any(|component| component == settings_dir)
-                        && self.handler_roots.iter().any(|r| path.starts_with(r))
+                        && self.handler_roots.iter().any(|r| {
+                            path.strip_prefix(r).is_ok_and(|relative| {
+                                !relative.iter().any(|component| component == settings_dir)
+                            })
+                        })
                     {
                         self.dir_debouncer.record(path);
                         continue;
@@ -1233,6 +1239,7 @@ impl UnifiedWatcher {
                 }
                 Err(e) => {
                     tracing::error!("[{handler_name}] handler error: {e}");
+                    self.note_unlanded_change();
                 }
             }
         }
@@ -1317,8 +1324,9 @@ impl UnifiedWatcher {
     /// Keep the index stale when a change could not be applied while a
     /// catch-up is in flight. Such a change is not journaled, and the walk
     /// may already have passed the file, so only another run picks it up.
+    /// The same holds for an entry that fails while the journal is replayed.
     fn note_unlanded_change(&mut self) {
-        if self.catch_up_task.is_some() {
+        if self.catch_up_task.is_some() || self.replaying {
             self.mark_stale();
         }
     }
@@ -1368,7 +1376,14 @@ impl UnifiedWatcher {
                 }
             }
             for path in &modified {
-                if roots.iter().any(|root| path.starts_with(root)) {
+                // Only files the batch lane indexes: a vanished one is a
+                // removal, and other handlers' files are not code.
+                let indexed = path.exists()
+                    && self
+                        .handlers
+                        .iter()
+                        .any(|h| h.covered_by_batch_sync() && h.matches(path));
+                if indexed && roots.iter().any(|root| path.starts_with(root)) {
                     self.record_replay(path.clone(), ReplayKind::Reindex, false);
                 }
             }
@@ -1432,6 +1447,7 @@ impl UnifiedWatcher {
                 }
                 Err(e) => {
                     tracing::error!("[{handler_name}] handler error: {e}");
+                    self.note_unlanded_change();
                 }
             }
         }
@@ -1515,7 +1531,11 @@ impl UnifiedWatcher {
                     }
                     ReindexActionOutcome::Failed(e) => {
                         tracing::error!("[{handler_name}] reindex failed: {e}");
-                        self.note_unlanded_change();
+                        // A file that cannot be indexed fails in the walk
+                        // too, so another run would not help it.
+                        if e.is_writer_unavailable() {
+                            self.note_unlanded_change();
+                        }
                     }
                 }
             }
@@ -1846,6 +1866,7 @@ impl UnifiedWatcher {
             }
         }
 
+        self.replaying = true;
         for entry in entries {
             let Some(action) = self.replay_action(entry).await else {
                 continue;
@@ -1854,6 +1875,7 @@ impl UnifiedWatcher {
                 tracing::error!("[watcher] replay action failed: {e}");
             }
         }
+        self.replaying = false;
 
         self.served_generation = Some(new_gen);
         self.journal.clear();
@@ -2352,6 +2374,7 @@ impl UnifiedWatcherBuilder {
             journal: Vec::new(),
             served_generation: None,
             journal_overflowed: false,
+            replaying: false,
             recursive_roots: cfg!(target_os = "macos"),
             native_roots: Vec::new(),
             admitted_dirs: BTreeSet::new(),

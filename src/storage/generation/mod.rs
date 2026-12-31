@@ -23,9 +23,9 @@ pub use gc::{GcSummary, RetentionPolicy, gc, gc_logged, spawn_startup_gc};
 pub use id::GenerationId;
 pub(crate) use layout::lock_exclusive;
 pub use layout::{
-    GenerationState, IndexLayout, ResolvedGeneration, classify, clone_generation,
-    free_space_preflight, generation_size, generation_touched_at, generation_unshared_size,
-    list_generations, migrate_flat_layout, resolve_current, resolve_current_with_recovery,
-    validate_generation,
+    GenerationDiskUsage, GenerationState, IndexLayout, ResolvedGeneration, classify,
+    clone_generation, free_space_preflight, generation_disk_usage, generation_size,
+    generation_touched_at, list_generations, migrate_flat_layout, resolve_current,
+    resolve_current_with_recovery, validate_generation,
 };
 pub use markers::{Building, Complete, CompleteFileEntry};

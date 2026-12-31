@@ -176,7 +176,9 @@ pub async fn run(
         watch_interval
     } else {
         config.server.watch_interval
-    };
+    }
+    // A zero polling interval panics in Tokio.
+    .max(1);
 
     match server_mode {
         "https" => {
