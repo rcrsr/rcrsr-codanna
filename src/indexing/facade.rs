@@ -32,7 +32,9 @@ use crate::semantic::{
 use crate::storage::generation::layout::unix_millis_now;
 #[cfg(test)]
 use crate::storage::generation::resolve_current;
-use crate::storage::generation::{Complete, migrate_flat_layout, resolve_current_with_recovery};
+use crate::storage::generation::{
+    Complete, migrate_flat_layout, resolve_current_with_recovery, validate_generation,
+};
 use crate::storage::{
     BuildFacade, BuildMode, DocumentIndex, EMISSION_SEMANTICS_VERSION, GenerationId, IndexLayout,
     IndexPersistence,
@@ -268,15 +270,23 @@ impl IndexFacade {
     /// writes an empty `index.meta` and `COMPLETE` manifest for it, then
     /// publishes it via [`IndexLayout::write_current`].
     ///
-    /// Deliberately minimal: no `BUILDING` marker / CAS-publish guard
-    /// against a second concurrent bootstrapper racing the same empty
-    /// root. That build-and-publish machinery is deferred to a later
-    /// phase; this bootstrap only needs to produce a valid, resolvable
-    /// empty generation for the common single-process case.
+    /// Runs under [`IndexLayout::lock_current`], so it cannot overwrite a
+    /// generation published while it waited: if `current` names a valid one
+    /// by then, that generation is opened instead. No `BUILDING` marker is
+    /// written, since every other `current` writer and GC wait on the same
+    /// locks.
     fn bootstrap_empty_generation(
         settings: Arc<Settings>,
         layout: IndexLayout,
     ) -> FacadeResult<Self> {
+        let lock = layout.lock_current()?;
+        // Not `resolve_current`: recovery takes this lock itself.
+        if let Some(id) = layout.read_current()?
+            && validate_generation(&layout, &id).is_ok()
+        {
+            return Self::open(settings, layout, id);
+        }
+
         let id = GenerationId::generate();
         let gen_dir = layout.gen_dir(&id);
 
@@ -301,6 +311,7 @@ impl IndexFacade {
         complete.write(&layout)?;
 
         layout.write_current(&id)?;
+        drop(lock);
 
         let pipeline = Self::pipeline_for(&settings, &layout, &id);
 
@@ -430,6 +441,15 @@ impl IndexFacade {
         broadcaster: Option<&crate::mcp::notifications::NotificationBroadcaster>,
     ) {
         let mut guard = shared.write().await;
+        // The hot-reload poll can load a just-published generation before its
+        // publisher gets here. That facade may have taken edits since, which
+        // `new` does not hold, so keep it.
+        if guard.generation_id() == new.generation_id() {
+            if let Some(broadcaster) = broadcaster {
+                broadcaster.send(crate::mcp::notifications::FileChangeEvent::IndexReloaded);
+            }
+            return;
+        }
         Self::swap_in_locked(&mut guard, new, broadcaster);
     }
 
@@ -627,7 +647,7 @@ impl IndexFacade {
     /// Save semantic search data to disk.
     pub fn save_semantic_search(&self, path: &Path) -> FacadeResult<()> {
         if let Some(ref semantic) = self.semantic_search {
-            let sem = semantic.lock().map_err(|_| IndexError::lock_error())?;
+            let mut sem = semantic.lock().map_err(|_| IndexError::lock_error())?;
             sem.save(path)?;
         }
         Ok(())
@@ -2603,9 +2623,9 @@ fn wait_at_mid_walk_barrier_for_test(semantic_dir: &Path) {
 ///   - Scoped reindex: unchanged -- a brief write lock on the live facade to
 ///     record newly indexed directories via [`IndexFacade::add_indexed_path`].
 ///
-/// `cancellation`, when provided, is checked once, as the first statement
-/// inside phase 3's publish `spawn_blocking` closure, strictly before
-/// [`IndexPersistence::publish_into_facade`] runs. If cancelled, `build` (the
+/// `cancellation`, when provided, is checked inside phase 3's publish
+/// `spawn_blocking` closure: before the publish starts, and again once it holds
+/// the GC and publish locks, before `current` moves. If cancelled, `build` (the
 /// generation's `BUILDING` guard) drops without publishing -- a clean orphan
 /// -- and this function returns [`IndexError::ReindexCancelled`] instead of
 /// swapping a new facade in. This is the shutdown seam: the watcher's
@@ -2696,8 +2716,9 @@ pub(crate) async fn reindex_locked(
     // there is anything to rebuild from BEFORE paying for
     // `snapshot_reindex_handles()` -> `ensure_embedding_pool()` (can load a
     // ~150MB fastembed model) and, for the non-force/incremental catch-up
-    // path, before `open_build(BuildMode::CloneCurrent)`'s byte-copy of the
-    // semantic store and index.meta plus a full semantic mmap reload -- all
+    // path, before `open_build(BuildMode::CloneCurrent)`'s generation clone
+    // (Tantivy and semantic files hardlinked, `index.meta` copied because it
+    // is written in place) plus a full semantic mmap reload -- all
     // of it done under the exclusive write guard taken below. This brief
     // read lock reads `indexer.pipeline().settings().resolved_indexed_paths()`
     // -- the exact collection `ReindexHandles::run` walks below when `paths`
@@ -2759,8 +2780,8 @@ pub(crate) async fn reindex_locked(
             }
             // Incremental catch-up (force: false): nothing to rebuild from,
             // so converge quietly rather than paying for a `CloneCurrent`
-            // build (byte-copy of the semantic store + a full mmap reload)
-            // that would only republish an unchanged generation.
+            // build (generation clone + a full semantic reload) that would
+            // only republish an unchanged generation.
             tracing::debug!(
                 "Skipping incremental catch-up: no explicit paths and no configured \
                  indexing.indexed_paths that still exist on disk as a directory \
@@ -2790,6 +2811,15 @@ pub(crate) async fn reindex_locked(
     // Either way, the owned write guard is moved into `spawn_blocking`
     // since both `snapshot_reindex_handles` (`ensure_embedding_pool`) and
     // `open_build` (hardlink clone, disk-space preflight) can block.
+    //
+    // Repairing a missing or damaged `current` can wait for another
+    // process's GC or publish, so do it before taking the write lock.
+    if paths_is_none {
+        let index_root = facade.read().await.index_layout().root().to_path_buf();
+        tokio::task::spawn_blocking(move || IndexPersistence::new(index_root).exists())
+            .await
+            .map_err(map_reindex_join_error)?;
+    }
     let owned_guard = Arc::clone(facade).write_owned().await;
     let (handles, build) = tokio::task::spawn_blocking(
         move || -> FacadeResult<(ReindexHandles, Option<BuildFacade>)> {
@@ -2826,8 +2856,8 @@ pub(crate) async fn reindex_locked(
                 };
                 // Runs while the live write guard is still held, so the
                 // live generation is quiescent for the duration of the
-                // clone. Only Tantivy segment files are hardlinked; the
-                // semantic store and `index.meta` are always byte-copied
+                // clone. Tantivy segments and semantic files are hardlinked;
+                // `index.meta` is byte-copied because it is written in place
                 // (see `clone_generation` in
                 // `src/storage/generation/layout.rs`).
                 let mut build = persistence
@@ -2947,49 +2977,26 @@ pub(crate) async fn reindex_locked(
             }
 
             let persistence = IndexPersistence::new(build.index_layout().root().to_path_buf());
-            let cancel = cancellation.clone();
-            // `publish_into_facade` performs blocking Tantivy/filesystem IO
-            // (save, manifest write, CAS rename, trailing gc). The
-            // cancellation check is the first statement in this closure --
-            // strictly before that IO starts -- so an abort of the task
-            // driving this future (which drops the outer future at whatever
-            // `.await` it is suspended at, but leaves this `spawn_blocking`
-            // closure running to completion regardless, per
-            // `spawn_blocking`'s documented behavior) cannot land a
-            // compare-and-swap that flips `current` to a new served
-            // generation after the awaiting continuation (`swap_in` below)
-            // has stopped being polled. When cancelled, `build` -- moved
-            // into this closure -- simply drops here: the generation's
-            // `BUILDING` guard is released, `current` is never touched, and
-            // a later `gc()` reclaims the orphaned directory.
+            // Publishing does blocking Tantivy/filesystem IO and may wait for
+            // a running GC. Aborting the task that drives this future drops
+            // the future but leaves this closure running, so the publish
+            // itself checks the token: before it starts, and again once it
+            // holds the locks. A cancelled build is dropped unpublished and a
+            // later `gc()` reclaims it.
             //
-            // Residual window: if cancellation lands *after* this check
-            // passes but *during* `publish_into_facade`'s own IO, the CAS
-            // still completes. This is accepted, not closed: the walk phase
-            // is multi-second while the CAS itself is sub-millisecond, so
-            // the harm is a complete, valid generation published during
-            // shutdown -- never corruption. Closing this fully would require
-            // threading the token into `publish_into_facade`
-            // (`src/storage/persistence.rs`), which is out of scope here.
-            let published = tokio::task::spawn_blocking(move || {
-                if cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
-                    return Ok::<_, IndexError>(None);
-                }
-                persistence.publish_into_facade(build).map(Some)
+            // Residual window: a cancellation after the second check still
+            // publishes. Only the marker removal and the `current` rename
+            // remain by then, and the result is a complete, valid generation.
+            let (_, new_facade) = tokio::task::spawn_blocking(move || {
+                persistence.publish_into_facade_unless_cancelled(build, cancellation.as_ref())
             })
             .await
             .map_err(map_reindex_join_error)??;
 
-            match published {
-                Some((_, new_facade)) => {
-                    // The reindex permit (`_reindex_permit`, still in scope)
-                    // stays held through this swap, so no concurrent
-                    // `reindex_locked` call can observe the facade
-                    // mid-swap.
-                    IndexFacade::swap_in(facade, new_facade, broadcaster).await;
-                }
-                None => return Err(IndexError::ReindexCancelled),
-            }
+            // The reindex permit (`_reindex_permit`, still in scope) stays
+            // held through this swap, so no concurrent `reindex_locked` call
+            // can observe the facade mid-swap.
+            IndexFacade::swap_in(facade, new_facade, broadcaster).await;
         }
         None => {
             // Scoped reindex, unchanged: brief write lock on the live
@@ -6718,7 +6725,7 @@ mod tests {
     // cost trio above: with nothing to rebuild from, it must converge
     // quietly (`Ok` with an empty outcome) rather than erroring, and -- the
     // point of the guard -- without ever opening a `CloneCurrent` build
-    // (which would byte-copy the semantic store and reload it for no
+    // (which would clone the generation and reload the semantic store for no
     // reason).
     #[tokio::test]
     async fn reindex_incremental_with_no_indexed_paths_skips_build_quietly() {
@@ -7158,7 +7165,11 @@ mod tests {
             "an aborted reindex must never publish; `current` must be unchanged"
         );
 
-        let summary = crate::storage::generation::gc(&layout, std::time::Duration::ZERO).unwrap();
+        let retention = crate::storage::generation::RetentionPolicy {
+            max_age: std::time::Duration::ZERO,
+            max_previous: 0,
+        };
+        let summary = crate::storage::generation::gc(&layout, retention).unwrap();
         assert!(
             summary.removed.contains(&build_id),
             "gc must reclaim the orphaned build generation left behind by the aborted reindex"
@@ -7263,7 +7274,11 @@ mod tests {
             "a cancelled reindex must never publish; `current` must be unchanged"
         );
 
-        let summary = crate::storage::generation::gc(&layout, std::time::Duration::ZERO).unwrap();
+        let retention = crate::storage::generation::RetentionPolicy {
+            max_age: std::time::Duration::ZERO,
+            max_previous: 0,
+        };
+        let summary = crate::storage::generation::gc(&layout, retention).unwrap();
         assert!(
             summary.removed.contains(&build_id),
             "gc must reclaim the orphaned build generation left behind by cancellation"
@@ -8273,6 +8288,60 @@ mod tests {
         assert!(
             !dir.path().join("tantivy").is_dir(),
             "artifacts must live under gen/, never directly at the index root"
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_opens_a_generation_published_while_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = settings_for(dir.path());
+        let layout = IndexLayout::new(dir.path().to_path_buf());
+        let gc_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(layout.gc_lock())
+            .expect("open gc.lock");
+        gc_lock.lock().expect("hold gc.lock as a publisher would");
+        let id = GenerationId::generate();
+
+        let (published, served) = std::thread::scope(|scope| {
+            let opener = scope.spawn(|| {
+                IndexFacade::new(Arc::clone(&settings)).map(|f| f.generation_id().clone())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            // Collected, not asserted: a panic while the lock is held would
+            // hang the join.
+            let published = (|| -> FacadeResult<()> {
+                DocumentIndex::new(layout.tantivy_dir(&id), &settings)?;
+                let mut meta = IndexMetadata::new();
+                meta.emission_version = Some(EMISSION_SEMANTICS_VERSION);
+                meta.save(&layout.gen_dir(&id))?;
+                Complete {
+                    id: id.clone(),
+                    parent: None,
+                    started_at: 0,
+                    completed_at: 0,
+                    builder_version: "0.0.0".to_string(),
+                    symbol_count: 0,
+                    file_count: 0,
+                    files: Vec::new(),
+                }
+                .write(&layout)?;
+                layout.write_current(&id)?;
+                Ok(())
+            })();
+
+            drop(gc_lock);
+            (published, opener.join().expect("opener thread"))
+        });
+
+        published.expect("publish a generation");
+        assert_eq!(served.expect("facade must open"), id);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("gen")).unwrap().count(),
+            1
         );
     }
 

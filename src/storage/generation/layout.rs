@@ -8,7 +8,7 @@
 //! path arithmetic -- no filesystem I/O -- so callers elsewhere in the
 //! crate never inline this derivation themselves.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -91,22 +91,51 @@ impl IndexLayout {
     }
 
     /// Path to the GC advisory lock file: `root/gc.lock`.
+    ///
+    /// Held by GC (which skips rather than waits), by rollback, and by every
+    /// `lock_current` holder: publish, pointer recovery, flat-layout
+    /// migration and empty-generation bootstrap.
     pub fn gc_lock(&self) -> PathBuf {
         self.root.join("gc.lock")
     }
 
     /// Path to the publish advisory lock file: `root/publish.lock`.
     ///
-    /// Guards the short compare-and-swap critical section in
-    /// [`crate::storage::persistence::IndexPersistence::publish`] that reads
-    /// `current` and, if it still matches the build's recorded parent,
-    /// flips it to the newly published generation. Deliberately a separate
-    /// lock file from [`Self::gc_lock`] -- `publish` must never nest inside
-    /// the GC lock (or vice versa), since either ordering risks a deadlock
-    /// against a concurrent caller that acquires the two locks in the
-    /// opposite order.
+    /// Guards read-then-write sequences on `current` and the generation it
+    /// names. Held by rollback, by the current-checked saves of
+    /// [`crate::storage::persistence::IndexPersistence`] (which take no other
+    /// lock), and by every `lock_current` holder: publish, pointer
+    /// recovery, flat-layout migration and empty-generation bootstrap.
+    /// Deliberately a separate lock file from [`Self::gc_lock`]: a caller
+    /// needing both takes `gc.lock` first, then `publish.lock`; never the
+    /// reverse.
     pub fn publish_lock(&self) -> PathBuf {
         self.root.join("publish.lock")
+    }
+
+    /// Block until this process holds every lock a `current` writer needs,
+    /// creating the index root if it does not exist.
+    ///
+    /// Takes `gc.lock`, then `publish.lock`. Not re-entrant: the holder would
+    /// wait on itself forever in any call that takes either lock. Those are
+    /// this function, [`migrate_flat_layout`], [`resolve_current`],
+    /// [`resolve_current_with_recovery`],
+    /// [`IndexFacade::new`](crate::indexing::facade::IndexFacade::new), and on
+    /// [`IndexPersistence`](crate::storage::persistence::IndexPersistence)
+    /// `exists`, `current_metadata`, `load_facade`, `load_facade_lite`,
+    /// `open_build`, the `publish` family and the `*_current_checked` saves. GC
+    /// does not wait; it skips its pass.
+    pub(crate) fn lock_current(&self) -> IndexResult<CurrentLock> {
+        fs::create_dir_all(&self.root).map_err(|e| IndexError::FileWrite {
+            path: self.root.clone(),
+            source: e,
+        })?;
+        let lock = |path: PathBuf| {
+            lock_exclusive(&path).map_err(|source| IndexError::FileWrite { path, source })
+        };
+        let gc = lock(self.gc_lock())?;
+        let publish = lock(self.publish_lock())?;
+        Ok(CurrentLock { publish, gc })
     }
 
     /// Read the generation id pointed to by `current`.
@@ -136,8 +165,9 @@ impl IndexLayout {
             Some(id) => Ok(Some(id)),
             None => {
                 tracing::warn!(
-                    "[generation] ignoring malformed current pointer at {}: {trimmed:?}",
-                    path.display()
+                    "[generation] ignoring malformed current pointer at {} ({} bytes)",
+                    path.display(),
+                    trimmed.len()
                 );
                 Ok(None)
             }
@@ -160,7 +190,19 @@ impl IndexLayout {
         let tmp_path = self.current_tmp_file();
         let final_path = self.current_file();
 
-        let mut file = fs::File::create(&tmp_path).map_err(|e| IndexError::FileWrite {
+        // `create_new` never follows a symlink, so a planted `current.tmp`
+        // cannot redirect this write; a leftover from a crash is cleared first.
+        match fs::remove_file(&tmp_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(IndexError::FileWrite {
+                    path: tmp_path,
+                    source,
+                });
+            }
+        }
+        let mut file = fs::File::create_new(&tmp_path).map_err(|e| IndexError::FileWrite {
             path: tmp_path.clone(),
             source: e,
         })?;
@@ -180,6 +222,35 @@ impl IndexLayout {
         })?;
 
         fsync_dir(&self.root)
+    }
+}
+
+/// Open (creating if needed) the advisory lock file at `path` and block until
+/// an exclusive lock on it is held. Dropping the returned file releases it.
+pub(crate) fn lock_exclusive(path: &Path) -> std::io::Result<File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Both `current` writer locks, held until drop. Built by
+/// [`IndexLayout::lock_current`].
+#[derive(Debug)]
+pub(crate) struct CurrentLock {
+    publish: File,
+    gc: File,
+}
+
+impl Drop for CurrentLock {
+    fn drop(&mut self) {
+        // Closing the files releases the locks too, so an unlock failure
+        // needs no handling.
+        let _ = self.publish.unlock();
+        let _ = self.gc.unlock();
     }
 }
 
@@ -461,10 +532,10 @@ fn clone_tantivy_dir(from_dir: &Path, to_dir: &Path) -> IndexResult<()> {
     Ok(())
 }
 
-/// Recursively copy every file under `from_dir` into the matching path
-/// under `to_dir`, never hardlinking (semantic files get rewritten wholesale
-/// so a shared inode would be unsafe) and skipping any `.staging-*`
-/// dir/file entirely.
+/// Recursively hardlink every file under `from_dir` into the matching path
+/// under `to_dir`, falling back to a copy per-file, and skipping any
+/// `.staging-*` dir/file entirely. Sharing inodes is safe because every
+/// writer of a semantic file replaces it by rename, never in place.
 ///
 /// A missing `from_dir` is not an error: some generations have no
 /// `semantic/` contents.
@@ -487,7 +558,7 @@ fn clone_semantic_dir(from_dir: &Path, to_dir: &Path) -> IndexResult<()> {
             .path()
             .strip_prefix(from_dir)
             .expect("walkdir always yields entries nested under the dir it walks");
-        copy_file(entry.path(), &to_dir.join(rel))?;
+        hardlink_or_copy(entry.path(), &to_dir.join(rel))?;
     }
     Ok(())
 }
@@ -502,11 +573,12 @@ fn clone_semantic_dir(from_dir: &Path, to_dir: &Path) -> IndexResult<()> {
 /// particular file (cross-device, FAT, permission), that one file falls
 /// back to a byte copy -- the rest of the clone still hardlinks.
 ///
-/// Every file under `from`'s `semantic/` directory, and `from`'s
-/// `index.meta`, are always byte-copied, never hardlinked, since semantic
-/// files get rewritten wholesale. Any `.staging-*` dir/file under
-/// `semantic/` (transient `SimpleSemanticSearch` staging output) is skipped
-/// entirely.
+/// Every file under `from`'s `semantic/` directory is hardlinked the same
+/// way, since `SimpleSemanticSearch::save` replaces each file by rename.
+/// Any `.staging-*` dir/file under `semantic/` (transient
+/// `SimpleSemanticSearch` staging output) is skipped entirely. `from`'s
+/// `index.meta` is always byte-copied: it is written in place, so a shared
+/// inode would let the clone overwrite the source's metadata.
 ///
 /// Precondition (not enforced here): the caller must ensure `from` is
 /// quiescent (no writer/builder active) for the duration of the clone; this
@@ -566,22 +638,19 @@ pub fn clone_generation(
 /// - Only when no `gen/` directory exists at all is a completely fresh flat
 ///   layout considered, and only when `tantivy/meta.json` exists directly
 ///   under `root`; a bare/empty `root` returns `Ok(None)` untouched.
+///
+/// Anything that would move files or write `current` runs under
+/// `IndexLayout::lock_current`, after the checks above are repeated.
 pub fn migrate_flat_layout(layout: &IndexLayout) -> IndexResult<Option<GenerationId>> {
-    if layout.current_file().is_file() {
+    if pending_migration(layout)?.is_none() {
         return Ok(None);
     }
-
-    let root = layout.root();
-    let id = match find_torn_migration(layout)? {
-        Some(id) => id,
-        None => {
-            if !root.join("tantivy").join("meta.json").is_file() {
-                return Ok(None);
-            }
-            GenerationId::generate()
-        }
+    let _lock = layout.lock_current()?;
+    let Some(id) = pending_migration(layout)? else {
+        return Ok(None);
     };
 
+    let root = layout.root();
     let gen_dir = layout.gen_dir(&id);
     fs::create_dir_all(&gen_dir).map_err(|e| IndexError::FileWrite {
         path: gen_dir.clone(),
@@ -611,9 +680,23 @@ pub fn migrate_flat_layout(layout: &IndexLayout) -> IndexResult<Option<Generatio
     Ok(Some(id))
 }
 
+/// The id [`migrate_flat_layout`] has to migrate into: a torn migration's,
+/// or a new one for a flat layout. `None` when `current` exists or there is
+/// neither.
+fn pending_migration(layout: &IndexLayout) -> IndexResult<Option<GenerationId>> {
+    if layout.current_file().is_file() {
+        return Ok(None);
+    }
+    if let Some(id) = find_torn_migration(layout)? {
+        return Ok(Some(id));
+    }
+    let flat_meta = layout.root().join("tantivy").join("meta.json");
+    Ok(flat_meta.is_file().then(GenerationId::generate))
+}
+
 /// Find the generation directory under `layout`'s `gen/` left behind by an
 /// interrupted previous [`migrate_flat_layout`] call, if any. Called only
-/// once [`migrate_flat_layout`] has already confirmed `current` does not
+/// once [`pending_migration`] has already confirmed `current` does not
 /// exist. Directories carrying a `BUILDING` marker are skipped: migration
 /// never writes one, so they are in-progress or orphaned builds from
 /// `IndexPersistence::open_build`, left for GC. Any other generation
@@ -799,7 +882,12 @@ pub struct ResolvedGeneration {
 ///
 /// Fast path: [`IndexLayout::read_current`] returns `Some(id)` and `id`
 /// passes [`validate_generation`] -- returns `Ok(Some(id))` with no other
-/// side effects.
+/// side effects and without locking. With no readable pointer and no `gen/`
+/// directory there is nothing to recover: returns `Ok(None)` without creating
+/// anything.
+///
+/// Otherwise takes `IndexLayout::lock_current` and starts over from
+/// `read_current`, so a pointer repaired while waiting is returned as is.
 ///
 /// Recovery path (current missing, torn, or its named generation fails
 /// validation): logs a `WARN` naming the specific failure, then scans every
@@ -818,6 +906,33 @@ pub struct ResolvedGeneration {
 pub fn resolve_current_with_recovery(
     layout: &IndexLayout,
 ) -> IndexResult<Option<ResolvedGeneration>> {
+    match layout.read_current()? {
+        Some(id) if validate_generation(layout, &id).is_ok() => {
+            return Ok(Some(ResolvedGeneration {
+                id,
+                recovered_from: None,
+            }));
+        }
+        Some(_) => {}
+        None => {
+            let gen_root = layout.root().join("gen");
+            let has_generations = gen_root.try_exists().map_err(|e| IndexError::FileRead {
+                path: gen_root,
+                source: e,
+            })?;
+            if !has_generations {
+                return Ok(None);
+            }
+        }
+    }
+
+    let _lock = layout.lock_current()?;
+    recover_current(layout)
+}
+
+/// The body of [`resolve_current_with_recovery`] that may write `DAMAGED` and
+/// `current`. The caller holds [`IndexLayout::lock_current`].
+fn recover_current(layout: &IndexLayout) -> IndexResult<Option<ResolvedGeneration>> {
     let current_id = layout.read_current()?;
     let mut failed: Option<(GenerationId, String)> = None;
 
@@ -1017,11 +1132,11 @@ pub(crate) fn classify_generations(
 /// Returns an empty list (not an error) when `gen/` does not exist yet.
 pub fn list_generations(
     layout: &IndexLayout,
-) -> IndexResult<Vec<(GenerationId, GenerationState, u64, Duration)>> {
+) -> IndexResult<Vec<(GenerationId, GenerationState, GenerationDiskUsage, Duration)>> {
     classify_generations(layout)?
         .into_iter()
         .map(|(id, state, age)| {
-            let size = generation_size(layout, &id)?;
+            let size = generation_disk_usage(layout, &id)?;
             Ok((id, state, size, age))
         })
         .collect()
@@ -1033,7 +1148,75 @@ pub fn list_generations(
 /// build's free-space preflight) should use this instead of scanning
 /// [`list_generations`] for a matching id.
 pub fn generation_size(layout: &IndexLayout, id: &GenerationId) -> IndexResult<u64> {
-    dir_size(&layout.gen_dir(id))
+    generation_disk_usage(layout, id).map(|usage| usage.total)
+}
+
+/// On-disk size of one generation's directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationDiskUsage {
+    /// Bytes in all its files.
+    pub total: u64,
+    /// Bytes in files whose link count is 1, i.e. what deleting just this
+    /// generation would free. Files hardlinked into another generation by
+    /// [`clone_generation`] are excluded. `None` on non-unix platforms, where
+    /// link counts are not available.
+    pub unshared: Option<u64>,
+}
+
+/// Measure `id`'s directory in one walk.
+pub fn generation_disk_usage(
+    layout: &IndexLayout,
+    id: &GenerationId,
+) -> IndexResult<GenerationDiskUsage> {
+    let dir = layout.gen_dir(id);
+    let mut total = 0u64;
+    let mut unshared = cfg!(unix).then_some(0u64);
+    for entry in walkdir::WalkDir::new(&dir) {
+        let entry = entry.map_err(|e| IndexError::FileRead {
+            path: dir.clone(),
+            source: std::io::Error::other(e),
+        })?;
+        if entry.file_type().is_file() {
+            let metadata = entry.metadata().map_err(|e| IndexError::FileRead {
+                path: entry.path().to_path_buf(),
+                source: std::io::Error::other(e),
+            })?;
+            total += metadata.len();
+            if let Some(unshared) = unshared.as_mut()
+                && is_unshared(&metadata)
+            {
+                *unshared += metadata.len();
+            }
+        }
+    }
+    Ok(GenerationDiskUsage { total, unshared })
+}
+
+#[cfg(unix)]
+fn is_unshared(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn is_unshared(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// When `id` was last written: the newer of `index.meta`'s `last_modified`
+/// and the modification time of `tantivy/meta.json`, which an in-place commit
+/// rewrites without touching `index.meta`. `None` if neither is readable.
+pub fn generation_touched_at(layout: &IndexLayout, id: &GenerationId) -> Option<SystemTime> {
+    let gen_dir = layout.gen_dir(id);
+    // `IndexMetadata::load` stamps a missing file with the current time.
+    let recorded = IndexMetadata::exists(&gen_dir)
+        .then(|| IndexMetadata::load(&gen_dir).ok())
+        .flatten()
+        .and_then(|meta| UNIX_EPOCH.checked_add(Duration::from_secs(meta.last_modified)));
+    let committed = fs::metadata(layout.tantivy_dir(id).join("meta.json"))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    recorded.max(committed)
 }
 
 /// Current unix-millis timestamp, saturating to 0 on a clock error rather
@@ -1057,25 +1240,6 @@ fn generation_age(id: &GenerationId, now_millis: u64) -> Duration {
     let timestamp_hex = &id.as_str()[..13];
     let created_millis = u64::from_str_radix(timestamp_hex, 16).unwrap_or(now_millis);
     Duration::from_millis(now_millis.saturating_sub(created_millis))
-}
-
-/// Sum the size in bytes of every regular file under `dir`, recursively.
-fn dir_size(dir: &Path) -> IndexResult<u64> {
-    let mut total = 0u64;
-    for entry in walkdir::WalkDir::new(dir) {
-        let entry = entry.map_err(|e| IndexError::FileRead {
-            path: dir.to_path_buf(),
-            source: std::io::Error::other(e),
-        })?;
-        if entry.file_type().is_file() {
-            let metadata = entry.metadata().map_err(|e| IndexError::FileRead {
-                path: entry.path().to_path_buf(),
-                source: std::io::Error::other(e),
-            })?;
-            total += metadata.len();
-        }
-    }
-    Ok(total)
 }
 
 /// Fsync `dir` so a preceding rename into it is durable across a crash.
@@ -1498,7 +1662,10 @@ mod tests {
         let (listed_id, state, size, age) = &listed[0];
         assert_eq!(listed_id, &id);
         assert_eq!(*state, GenerationState::Current);
-        assert!(*size > 0, "on-disk size must include the written fixture");
+        assert!(
+            size.total > 0,
+            "on-disk size must include the written fixture"
+        );
         // The fixture was just written, so its age must be small.
         assert!(*age < Duration::from_secs(60));
     }
@@ -1699,22 +1866,36 @@ mod tests {
     }
 
     #[test]
-    fn clone_generation_copies_index_meta_and_semantic_files() {
+    #[cfg(unix)]
+    fn test_clone_generation_hardlinks_semantic_files_and_copies_index_meta() {
+        use std::os::unix::fs::MetadataExt;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let layout = layout_in(&dir);
         let from = GenerationId::generate();
         write_valid_generation(&layout, &from);
+        let semantic_files = ["segment_0.vec", "metadata.json", "languages.json"];
+        for name in ["segment_0.vec", "languages.json"] {
+            fs::write(layout.gen_dir(&from).join("semantic").join(name), b"data")
+                .expect("write semantic fixture");
+        }
         let to = GenerationId::generate();
 
         clone_generation(&layout, &from, &to).expect("clone generation");
 
-        assert!(layout.gen_dir(&to).join("index.meta").is_file());
-        assert!(
-            layout
-                .gen_dir(&to)
-                .join("semantic")
-                .join("metadata.json")
-                .is_file()
+        let ino = |id: &GenerationId, rel: &str| {
+            fs::metadata(layout.gen_dir(id).join(rel))
+                .expect("stat generation file")
+                .ino()
+        };
+        for name in semantic_files {
+            let rel = format!("semantic/{name}");
+            assert_eq!(ino(&from, &rel), ino(&to, &rel), "{rel} must be hardlinked");
+        }
+        assert_ne!(
+            ino(&from, "index.meta"),
+            ino(&to, "index.meta"),
+            "index.meta is written in place, so it must be byte-copied"
         );
         assert!(validate_generation(&layout, &to).is_ok());
     }
@@ -2092,6 +2273,107 @@ mod tests {
         );
     }
 
+    fn set_mtime(path: &Path, time: SystemTime) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for set_modified")
+            .set_modified(time)
+            .expect("set mtime");
+    }
+
+    fn epoch_plus(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_generation_disk_usage_counts_only_singly_linked_files_as_unshared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let id = GenerationId::generate();
+        let tantivy = layout.tantivy_dir(&id);
+        fs::create_dir_all(&tantivy).expect("create tantivy dir");
+        fs::write(tantivy.join("shared.store"), [0u8; 100]).expect("write shared");
+        fs::write(tantivy.join("unique.store"), [0u8; 7]).expect("write unique");
+        fs::hard_link(tantivy.join("shared.store"), dir.path().join("other-link"))
+            .expect("hard link");
+
+        let usage = generation_disk_usage(&layout, &id).expect("disk usage");
+
+        assert_eq!(usage.total, 107);
+        assert_eq!(usage.unshared, Some(7));
+    }
+
+    #[test]
+    fn test_generation_disk_usage_reports_a_missing_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let result = generation_disk_usage(&layout, &GenerationId::generate());
+
+        assert!(matches!(result, Err(IndexError::FileRead { .. })));
+    }
+
+    #[test]
+    fn test_generation_touched_at_follows_an_in_place_tantivy_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let id = GenerationId::generate();
+        let tantivy = layout.tantivy_dir(&id);
+        fs::create_dir_all(&tantivy).expect("create tantivy dir");
+
+        let mut schema = tantivy::schema::Schema::builder();
+        schema.add_text_field("name", tantivy::schema::TEXT);
+        let index = tantivy::Index::create_in_dir(&tantivy, schema.build()).expect("create index");
+        let mut writer = index
+            .writer::<tantivy::TantivyDocument>(15_000_000)
+            .expect("index writer");
+
+        let mut meta = IndexMetadata::new();
+        meta.last_modified = 2_000_000;
+        meta.save(&layout.gen_dir(&id)).expect("save index.meta");
+        layout.write_current(&id).expect("write current");
+        set_mtime(&tantivy.join("meta.json"), epoch_plus(1_000_000));
+        assert_eq!(
+            generation_touched_at(&layout, &id),
+            Some(epoch_plus(2_000_000)),
+            "last_modified is newer than the tantivy commit"
+        );
+        let meta_bytes = fs::read(layout.meta_path(&id)).expect("read index.meta");
+
+        let before_commit = SystemTime::now() - Duration::from_secs(60);
+        writer.commit().expect("commit");
+
+        let touched = generation_touched_at(&layout, &id).expect("touched after commit");
+        assert!(
+            touched > before_commit,
+            "commit must move touched: {touched:?}"
+        );
+        assert_eq!(
+            fs::read(layout.meta_path(&id)).expect("re-read index.meta"),
+            meta_bytes
+        );
+    }
+
+    #[test]
+    fn test_generation_touched_at_without_index_meta_does_not_report_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let id = GenerationId::generate();
+        let tantivy = layout.tantivy_dir(&id);
+        fs::create_dir_all(&tantivy).expect("create tantivy dir");
+
+        assert_eq!(generation_touched_at(&layout, &id), None);
+
+        fs::write(tantivy.join("meta.json"), "{}").expect("write meta.json");
+        set_mtime(&tantivy.join("meta.json"), epoch_plus(1_000_000));
+
+        assert_eq!(
+            generation_touched_at(&layout, &id),
+            Some(epoch_plus(1_000_000))
+        );
+    }
+
     #[test]
     fn free_space_preflight_against_errs_when_needed_exceeds_available() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2162,5 +2444,95 @@ mod tests {
         let result = free_space_preflight_against(&root, u64::MAX, fake_disks.into_iter());
 
         assert!(result.is_ok());
+    }
+
+    fn hold_gc_lock(layout: &IndexLayout) -> fs::File {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(layout.gc_lock())
+            .expect("open gc.lock");
+        file.lock().expect("hold gc.lock as a running GC would");
+        file
+    }
+
+    #[test]
+    fn test_recovery_waits_for_gc_and_rechecks_current() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let layout = layout_in(&dir);
+        let older = GenerationId::generate();
+        write_valid_generation(&layout, &older);
+        std::thread::sleep(Duration::from_millis(5));
+        let newer = GenerationId::generate();
+        write_valid_generation(&layout, &newer);
+        let torn = "not-a-valid-generation-id\n";
+        fs::write(layout.current_file(), torn).expect("write torn current pointer");
+
+        let gc_lock = hold_gc_lock(&layout);
+        let (current_while_held, written, current_after, resolved) = std::thread::scope(|scope| {
+            let resolver = scope.spawn(|| resolve_current_with_recovery(&layout));
+            std::thread::sleep(Duration::from_millis(200));
+            let current_while_held = fs::read_to_string(layout.current_file());
+            let written = layout.write_current(&older);
+
+            // Release before joining and before any assertion: a failed
+            // assertion while the lock is held would hang the join.
+            drop(gc_lock);
+            let resolved = resolver.join().expect("resolver thread");
+            (current_while_held, written, layout.read_current(), resolved)
+        });
+
+        assert_eq!(
+            current_while_held.expect("read raw current"),
+            torn,
+            "recovery must not rewrite current while gc.lock is held"
+        );
+        written.expect("write current");
+        let resolved = resolved
+            .expect("resolve current")
+            .expect("a generation must resolve");
+        assert_eq!(resolved.id, older);
+        assert_eq!(resolved.recovered_from, None);
+        assert_eq!(current_after.expect("read current"), Some(older));
+    }
+
+    #[test]
+    fn test_migration_waits_for_gc() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let layout = layout_in(&dir);
+        write_flat_layout(&layout);
+        let flat_meta = layout.root().join("tantivy").join("meta.json");
+
+        let gc_lock = hold_gc_lock(&layout);
+        let (flat_kept, migrated) = std::thread::scope(|scope| {
+            let migrator = scope.spawn(|| migrate_flat_layout(&layout));
+            std::thread::sleep(Duration::from_millis(200));
+            let flat_kept = flat_meta.is_file();
+            drop(gc_lock);
+            (flat_kept, migrator.join().expect("migrator thread"))
+        });
+
+        assert!(
+            flat_kept,
+            "migration must not move files while gc.lock is held"
+        );
+        assert!(migrated.expect("migrate flat layout").is_some());
+    }
+
+    #[test]
+    fn test_probing_an_unindexed_root_creates_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let empty = IndexLayout::new(dir.path().join("empty"));
+        fs::create_dir(empty.root()).expect("create empty root");
+        let missing = IndexLayout::new(dir.path().join("missing"));
+
+        for layout in [&empty, &missing] {
+            assert!(migrate_flat_layout(layout).expect("migrate").is_none());
+            assert!(resolve_current(layout).expect("resolve").is_none());
+        }
+
+        assert_eq!(fs::read_dir(empty.root()).expect("read root").count(), 0);
+        assert!(!missing.root().exists());
     }
 }

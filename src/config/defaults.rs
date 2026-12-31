@@ -107,6 +107,13 @@ pub(super) fn default_idle_shutdown_minutes() -> u64 {
 pub(super) fn default_previous_generation_max_age_hours() -> u64 {
     24
 }
+/// Maximum number of previous (non-current) generations kept by a GC pass.
+///
+/// Defaults to 3, which bounds disk usage when many publishes land inside
+/// the age window while still leaving generations to roll back to.
+pub(super) fn default_previous_generation_max_count() -> usize {
+    3
+}
 pub(super) fn default_test_path_patterns() -> Vec<String> {
     vec![
         "tests/".to_string(),

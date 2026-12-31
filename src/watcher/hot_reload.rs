@@ -82,8 +82,11 @@ impl HotReloadWatcher {
         // Check for document store changes (state.json modified externally)
         self.check_document_changes();
 
-        // Check if index file exists
-        if !self.persistence.exists() {
+        // Check if index file exists. This repairs a missing or damaged
+        // `current`, which can wait for another process's GC or publish, so it
+        // runs off the async workers and before the facade lock is taken.
+        let persistence = IndexPersistence::new(self.index_path.clone());
+        if !tokio::task::spawn_blocking(move || persistence.exists()).await? {
             debug!("Index file does not exist at {:?}", self.index_path);
             return Ok(());
         }
@@ -120,7 +123,7 @@ impl HotReloadWatcher {
         let mut facade_guard = self.facade.write().await;
         match self
             .persistence
-            .load_facade(Arc::clone(facade_guard.settings()))
+            .load_facade_without_recovery(Arc::clone(facade_guard.settings()))
         {
             Ok(new_facade) => {
                 // Under the held write guard: adopt the reindex gate, re-attach
@@ -488,6 +491,52 @@ mod tests {
                 .collect();
             assert_eq!(callees, vec![format!("{name}_helper")], "{name}");
         }
+    }
+
+    // On one worker thread, a check that waited for the lock inline would stop
+    // every other task until the lock is released.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_pointer_recovery_does_not_block_queries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().join("index"));
+        let facade = Arc::new(RwLock::new(IndexFacade::new(settings.clone()).unwrap()));
+        let mut watcher =
+            HotReloadWatcher::new(facade.clone(), settings.clone(), Duration::from_secs(3600));
+        let newest = publish_clone_of_current(&settings);
+        let layout = IndexLayout::new(settings.index_path.clone());
+        std::fs::write(settings.index_path.join("current"), "torn\n").unwrap();
+
+        let gc_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(layout.gc_lock())
+            .unwrap();
+        gc_lock.lock().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let releaser = {
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                released.store(true, Ordering::SeqCst);
+                drop(gc_lock);
+            })
+        };
+
+        let reload =
+            tokio::spawn(
+                async move { watcher.check_and_reload().await.map_err(|e| e.to_string()) },
+            );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(facade.read().await);
+        let answered_while_locked = !released.load(Ordering::SeqCst);
+        reload.await.unwrap().unwrap();
+        releaser.join().unwrap();
+
+        assert!(answered_while_locked, "a query waited for gc.lock");
+        assert_eq!(facade.read().await.generation_id(), &newest);
     }
 
     // A settings reload swaps in a facade over the merged root list and

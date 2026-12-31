@@ -3,7 +3,7 @@
 use crate::SymbolId;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Error type for semantic search operations
@@ -62,6 +62,11 @@ pub struct SimpleSemanticSearch {
 
     /// Metadata for tracking model info and timestamps
     metadata: Option<crate::semantic::SemanticMetadata>,
+
+    /// The directory whose files equal the in-memory state, if any. `save`
+    /// to that directory is a no-op, so files hardlinked between index
+    /// generations stay shared until the embeddings actually change.
+    saved_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for SimpleSemanticSearch {
@@ -160,6 +165,7 @@ impl SimpleSemanticSearch {
             model: Some(Mutex::new(text_model)),
             dimensions,
             metadata: Some(metadata),
+            saved_dir: None,
         })
     }
 
@@ -198,6 +204,7 @@ impl SimpleSemanticSearch {
             )));
         }
 
+        self.saved_dir = None;
         self.embeddings.insert(symbol_id, embedding);
         Ok(())
     }
@@ -214,6 +221,7 @@ impl SimpleSemanticSearch {
 
         // Then store the language mapping
         if self.embeddings.contains_key(&symbol_id) {
+            self.saved_dir = None;
             self.symbol_languages
                 .insert(symbol_id, language.to_string());
         }
@@ -233,6 +241,9 @@ impl SimpleSemanticSearch {
             } else {
                 dropped += 1;
             }
+        }
+        if count > 0 {
+            self.saved_dir = None;
         }
         if dropped > 0 {
             // This typically means the backend dimension changed without a --force re-index.
@@ -472,6 +483,9 @@ impl SimpleSemanticSearch {
 
     /// Clear all embeddings
     pub fn clear(&mut self) {
+        if !self.embeddings.is_empty() || !self.symbol_languages.is_empty() {
+            self.saved_dir = None;
+        }
         self.embeddings.clear();
         self.symbol_languages.clear();
     }
@@ -482,8 +496,11 @@ impl SimpleSemanticSearch {
     /// that no longer exist.
     pub fn remove_embeddings(&mut self, symbol_ids: &[SymbolId]) {
         for id in symbol_ids {
-            self.embeddings.remove(id);
-            self.symbol_languages.remove(id);
+            let had_embedding = self.embeddings.remove(id).is_some();
+            let had_language = self.symbol_languages.remove(id).is_some();
+            if had_embedding || had_language {
+                self.saved_dir = None;
+            }
         }
     }
 
@@ -494,11 +511,27 @@ impl SimpleSemanticSearch {
 
     /// Save embeddings to disk using the efficient vector storage
     ///
+    /// Does nothing when `path` already holds exactly the in-memory state
+    /// (loaded from or last saved there, unchanged since) and its vector,
+    /// metadata and language files still exist. Every file is replaced by rename, never
+    /// written in place, so a file hardlinked into another generation keeps
+    /// its bytes.
+    ///
     /// # Arguments
     /// * `path` - Path where semantic data should be stored
-    pub fn save(&self, path: &Path) -> Result<(), SemanticSearchError> {
+    pub fn save(&mut self, path: &Path) -> Result<(), SemanticSearchError> {
         use crate::semantic::{SemanticMetadata, SemanticVectorStorage};
         use crate::vector::VectorDimension;
+
+        if self.saved_dir.as_deref() == Some(path)
+            && path.join("segment_0.vec").is_file()
+            && path.join("metadata.json").is_file()
+            && path.join("languages.json").is_file()
+        {
+            return Ok(());
+        }
+        // A save that fails partway must never look clean.
+        self.saved_dir = None;
 
         // Ensure the directory exists
         std::fs::create_dir_all(path).map_err(|e| SemanticSearchError::StorageError {
@@ -506,17 +539,23 @@ impl SimpleSemanticSearch {
             suggestion: "Check directory permissions".to_string(),
         })?;
 
-        let (model_name, is_remote_backend) = if let Some(ref meta) = self.metadata {
-            (meta.model_name.clone(), meta.is_remote())
-        } else {
-            // Legacy instance without metadata — infer from model field presence
-            ("AllMiniLML6V2".to_string(), self.model.is_none())
-        };
-
-        let metadata = if is_remote_backend {
-            SemanticMetadata::new_remote(model_name, self.dimensions, self.embeddings.len())
-        } else {
-            SemanticMetadata::new(model_name, self.dimensions, self.embeddings.len())
+        // Refresh a copy so `created_at` survives; `self.metadata` takes it
+        // only once every file is in place.
+        let count = self.embeddings.len();
+        let metadata = match self.metadata.clone() {
+            Some(mut meta) => {
+                meta.update(count);
+                meta
+            }
+            // Legacy instance without metadata: infer from model field presence
+            None => {
+                let model_name = "AllMiniLML6V2".to_string();
+                if self.model.is_none() {
+                    SemanticMetadata::new_remote(model_name, self.dimensions, count)
+                } else {
+                    SemanticMetadata::new(model_name, self.dimensions, count)
+                }
+            }
         };
 
         // Create storage with our dimension
@@ -616,6 +655,8 @@ impl SimpleSemanticSearch {
         // has been renamed out already.
         let _ = std::fs::remove_dir_all(&staging_dir);
 
+        self.saved_dir = Some(path.to_path_buf());
+        self.metadata = Some(metadata);
         Ok(())
     }
 
@@ -633,6 +674,7 @@ impl SimpleSemanticSearch {
             model: None,
             dimensions,
             metadata: Some(metadata),
+            saved_dir: None,
         }
     }
 
@@ -700,6 +742,7 @@ impl SimpleSemanticSearch {
             model: None,
             dimensions: metadata.dimension,
             metadata: Some(metadata),
+            saved_dir: Some(path.to_path_buf()),
         })
     }
 
@@ -781,6 +824,7 @@ impl SimpleSemanticSearch {
             model: Some(Mutex::new(text_model)),
             dimensions: metadata.dimension,
             metadata: Some(metadata),
+            saved_dir: Some(path.to_path_buf()),
         })
     }
 }
@@ -858,11 +902,13 @@ mod tests {
                         (id, v, "rust".to_string())
                     })
                     .collect();
-                search.store_embeddings(items);
+                search.store_embeddings(items.clone());
 
                 barrier.wait();
                 let mut errors = Vec::new();
                 for _ in 0..50 {
+                    // Re-storing dirties the instance so every save writes.
+                    search.store_embeddings(items.clone());
                     if let Err(e) = search.save(&path) {
                         errors.push(e.to_string());
                     }
@@ -886,6 +932,217 @@ mod tests {
             16,
             "the promoted generation is complete"
         );
+    }
+
+    #[cfg(unix)]
+    fn inode(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().ino()
+    }
+
+    #[cfg(unix)]
+    fn item(id: u32) -> (SymbolId, Vec<f32>, String) {
+        (
+            SymbolId::new(id).unwrap(),
+            vec![id as f32; 8],
+            "rust".to_string(),
+        )
+    }
+
+    /// A model-free instance holding two embeddings, already saved to `dir`.
+    #[cfg(unix)]
+    fn saved_search(dir: &Path) -> SimpleSemanticSearch {
+        let mut search = SimpleSemanticSearch::new_empty(8, "test-remote");
+        search.store_embeddings(vec![item(1), item(2)]);
+        search.save(dir).unwrap();
+        search
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_unchanged_keeps_the_vector_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vec_file = dir.path().join("segment_0.vec");
+        let mut search = saved_search(dir.path());
+        let before = inode(&vec_file);
+
+        search.save(dir.path()).unwrap();
+
+        assert_eq!(inode(&vec_file), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_after_load_keeps_the_vector_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vec_file = dir.path().join("segment_0.vec");
+        saved_search(dir.path());
+        let before = inode(&vec_file);
+
+        let mut loaded = SimpleSemanticSearch::load_remote(dir.path()).unwrap();
+        loaded.save(dir.path()).unwrap();
+
+        assert_eq!(inode(&vec_file), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_rewrites_after_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let vec_file = dir.path().join("segment_0.vec");
+        let mut search = saved_search(dir.path());
+        let before = inode(&vec_file);
+
+        search.store_embeddings(vec![item(3)]);
+        search.save(dir.path()).unwrap();
+
+        assert_ne!(inode(&vec_file), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_rewrites_only_when_a_removed_id_was_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let vec_file = dir.path().join("segment_0.vec");
+        let mut search = saved_search(dir.path());
+        let before = inode(&vec_file);
+
+        search.remove_embeddings(&[SymbolId::new(99).unwrap()]);
+        search.save(dir.path()).unwrap();
+        assert_eq!(
+            inode(&vec_file),
+            before,
+            "removing an absent id is no change"
+        );
+
+        search.remove_embeddings(&[SymbolId::new(1).unwrap()]);
+        search.save(dir.path()).unwrap();
+        assert_ne!(inode(&vec_file), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_refreshes_metadata_and_keeps_created_at() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut search = saved_search(dir.path());
+        let meta = search.metadata.as_mut().unwrap();
+        meta.created_at = 1;
+        meta.updated_at = 1;
+
+        search.store_embeddings(vec![item(3)]);
+        search.save(dir.path()).unwrap();
+
+        let in_memory = search.metadata().unwrap();
+        assert_eq!(in_memory.created_at, 1);
+        assert!(in_memory.updated_at > 1);
+        assert_eq!(in_memory.embedding_count, 3);
+        assert!(in_memory.is_remote());
+        assert_eq!(in_memory.model_name, "test-remote");
+        assert_eq!(in_memory.dimension, 8);
+        let on_disk = crate::semantic::SemanticMetadata::load(dir.path()).unwrap();
+        assert_eq!(on_disk.created_at, in_memory.created_at);
+        assert_eq!(on_disk.updated_at, in_memory.updated_at);
+        assert_eq!(on_disk.embedding_count, in_memory.embedding_count);
+        assert_eq!(on_disk.backend, in_memory.backend);
+        assert_eq!(on_disk.model_name, in_memory.model_name);
+        assert_eq!(on_disk.dimension, in_memory.dimension);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_unchanged_save_keeps_updated_at() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut search = saved_search(dir.path());
+        search.metadata.as_mut().unwrap().updated_at = 1;
+
+        search.save(dir.path()).unwrap();
+
+        assert_eq!(search.metadata().unwrap().updated_at, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_writes_to_another_dir_and_restores_a_deleted_vector_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let vec_file = other.path().join("segment_0.vec");
+        let mut stale = SimpleSemanticSearch::new_empty(8, "test-remote");
+        stale.store_embeddings(vec![item(7)]);
+        stale.save(other.path()).unwrap();
+        let before = inode(&vec_file);
+        let mut search = saved_search(dir.path());
+
+        // `other` holds a complete set of files, but not this instance's.
+        search.save(other.path()).unwrap();
+        assert_ne!(inode(&vec_file), before);
+        let loaded = SimpleSemanticSearch::load_remote(other.path()).unwrap();
+        assert_eq!(loaded.embedding_count(), 2);
+
+        for name in ["segment_0.vec", "metadata.json", "languages.json"] {
+            std::fs::remove_file(other.path().join(name)).unwrap();
+            search.save(other.path()).unwrap();
+            assert!(other.path().join(name).is_file(), "{name} not restored");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_after_a_failed_save_writes_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut search = saved_search(dir.path());
+
+        // A missing vector file forces a write, and a directory in place of
+        // languages.json makes that write fail after the vector file landed.
+        std::fs::remove_file(dir.path().join("segment_0.vec")).unwrap();
+        std::fs::remove_file(dir.path().join("languages.json")).unwrap();
+        std::fs::create_dir(dir.path().join("languages.json")).unwrap();
+
+        assert!(search.save(dir.path()).is_err());
+        assert!(
+            search.save(dir.path()).is_err(),
+            "a failed save must not leave the instance looking clean"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_save_into_a_hardlinked_clone_leaves_the_parent_intact() {
+        let parent = tempfile::tempdir().unwrap();
+        let clone = tempfile::tempdir().unwrap();
+        saved_search(parent.path());
+        let names = ["segment_0.vec", "metadata.json", "languages.json"];
+        for name in names {
+            std::fs::hard_link(parent.path().join(name), clone.path().join(name)).unwrap();
+        }
+        let read_parent = || names.map(|name| std::fs::read(parent.path().join(name)).unwrap());
+        let before = read_parent();
+
+        let mut search = SimpleSemanticSearch::load_remote(clone.path()).unwrap();
+        search.store_embeddings(vec![item(3)]);
+        search.save(clone.path()).unwrap();
+
+        assert_eq!(read_parent(), before);
+    }
+
+    #[test]
+    #[ignore = "Downloads 86MB model - run with --ignored for semantic tests"]
+    fn test_save_rewrites_after_indexing_a_doc_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut search = SimpleSemanticSearch::new(1).unwrap();
+        search.save(dir.path()).unwrap();
+        let id = SymbolId::new(1).unwrap();
+
+        search.index_doc_comment(id, "Parse JSON data").unwrap();
+        search.save(dir.path()).unwrap();
+        let loaded = SimpleSemanticSearch::load(dir.path(), 1).unwrap();
+        assert_eq!(loaded.embedding_count(), 1);
+
+        search
+            .index_doc_comment_with_language(id, "Parse JSON data", "rust")
+            .unwrap();
+        search.save(dir.path()).unwrap();
+        let languages = std::fs::read_to_string(dir.path().join("languages.json")).unwrap();
+        assert!(languages.contains("rust"), "got {languages}");
     }
 
     #[test]

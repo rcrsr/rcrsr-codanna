@@ -198,7 +198,7 @@ impl Pipeline {
         let Some(sem) = semantic else {
             return Ok(());
         };
-        let guard = sem.lock().map_err(|_| PipelineError::Parse {
+        let mut guard = sem.lock().map_err(|_| PipelineError::Parse {
             path: PathBuf::new(),
             reason: "Failed to lock semantic search".to_string(),
         })?;

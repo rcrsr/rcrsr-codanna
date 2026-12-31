@@ -16,6 +16,7 @@
 //!
 //! For logging, use `RUST_LOG` environment variable directly (standard Rust pattern).
 
+use crate::storage::generation::RetentionPolicy;
 use figment::{
     Figment,
     providers::{Env, Format, Serialized, Toml},
@@ -124,6 +125,13 @@ pub struct IndexingConfig {
     #[serde(default = "default_previous_generation_max_age_hours")]
     pub previous_generation_max_age_hours: u64,
 
+    /// Maximum number of previous (non-current) generations kept by a GC
+    /// pass, newest first. A previous generation is deleted when it exceeds
+    /// this count or `previous_generation_max_age_hours`, whichever comes
+    /// first. `0` keeps none.
+    #[serde(default = "default_previous_generation_max_count")]
+    pub previous_generation_max_count: usize,
+
     /// Patterns to ignore during indexing
     #[serde(default)]
     pub ignore_patterns: Vec<String>,
@@ -160,20 +168,51 @@ pub struct IndexingConfig {
 }
 
 impl IndexingConfig {
-    /// Convert [`Self::previous_generation_max_age_hours`] into a
-    /// [`std::time::Duration`].
+    /// Build the GC [`RetentionPolicy`] from the configured age and count
+    /// limits.
     ///
     /// This is the single hours-to-duration conversion point for previous
     /// generation age; all callers should use this accessor rather than
     /// computing `Duration::from_secs(hours * 3600)` inline.
-    pub fn previous_generation_max_age(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.previous_generation_max_age_hours.saturating_mul(3600))
+    pub fn previous_generation_retention(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            max_age: std::time::Duration::from_secs(
+                self.previous_generation_max_age_hours.saturating_mul(3600),
+            ),
+            max_previous: self.previous_generation_max_count,
+        }
     }
 }
 
 #[cfg(test)]
 mod indexing_config_tests {
     use super::*;
+
+    #[test]
+    fn test_absent_previous_generation_max_count_defaults_to_three() {
+        let config: IndexingConfig = toml::from_str("").expect("parse empty indexing table");
+
+        assert_eq!(config.previous_generation_retention().max_previous, 3);
+        assert_eq!(
+            IndexingConfig::default()
+                .previous_generation_retention()
+                .max_previous,
+            3
+        );
+    }
+
+    #[test]
+    fn test_explicit_previous_generation_max_count_is_parsed() {
+        let config: IndexingConfig =
+            toml::from_str("previous_generation_max_count = 7").expect("parse explicit count");
+
+        assert_eq!(config.previous_generation_retention().max_previous, 7);
+    }
+
+    #[test]
+    fn test_negative_previous_generation_max_count_is_rejected() {
+        assert!(toml::from_str::<IndexingConfig>("previous_generation_max_count = -1").is_err());
+    }
 
     #[test]
     fn previous_generation_max_age_saturates_instead_of_overflowing() {
@@ -187,7 +226,7 @@ mod indexing_config_tests {
         // direction, since it never deletes rather than wrapping to a small
         // cutoff that would delete everything.
         assert_eq!(
-            config.previous_generation_max_age(),
+            config.previous_generation_retention().max_age,
             std::time::Duration::from_secs(u64::MAX)
         );
     }
@@ -321,11 +360,11 @@ pub struct FileWatchConfig {
     /// Independent of `refresh_on_overflow` (which governs overflow of the
     /// live watch queue, not startup). A catch-up reindex is incremental: it
     /// clones the current generation (Tantivy segments are hardlinked; the
-    /// semantic store and `index.meta` are byte-copied) and walks the
-    /// registered indexed paths, re-parsing and re-embedding only files
-    /// whose content hash changed and cleaning up symbols for files that
-    /// vanished from disk while the watcher was down; unchanged files cost
-    /// nothing. If a previously-indexed root was removed from
+    /// semantic store files are hardlinked too, `index.meta` is byte-copied)
+    /// and walks the registered indexed paths, re-parsing and re-embedding
+    /// only files whose content hash changed and cleaning up symbols for
+    /// files that vanished from disk while the watcher was down; unchanged
+    /// files cost nothing. If a previously-indexed root was removed from
     /// `indexing.indexed_paths`, or its directory no longer exists, and at
     /// least one other configured root is still valid, the catch-up
     /// automatically falls back to a one-time fresh rebuild so that root's
@@ -502,6 +541,7 @@ impl Default for IndexingConfig {
             tantivy_heap_mb: default_tantivy_heap_mb(),
             max_retry_attempts: default_max_retry_attempts(),
             previous_generation_max_age_hours: default_previous_generation_max_age_hours(),
+            previous_generation_max_count: default_previous_generation_max_count(),
             // No default patterns: `target/**`, `node_modules/**`, `.git/**`,
             // and `*.generated.*` are already excluded by the default
             // `.codannaignore` shipped by `codanna init`, so duplicating

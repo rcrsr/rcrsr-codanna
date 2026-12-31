@@ -176,7 +176,9 @@ pub async fn run(
         watch_interval
     } else {
         config.server.watch_interval
-    };
+    }
+    // A zero polling interval panics in Tokio.
+    .max(1);
 
     match server_mode {
         "https" => {
@@ -1028,10 +1030,9 @@ async fn run_stdio_server(
     // Startup GC: reclaim stale generations left behind by a prior run, once
     // per process start, independent of whether the watcher below ends up
     // starting.
-    let _ = crate::storage::generation::gc_logged(
-        facade.index_layout(),
-        facade.settings().indexing.previous_generation_max_age(),
-        "startup",
+    crate::storage::generation::spawn_startup_gc(
+        facade.index_layout().clone(),
+        facade.settings().indexing.previous_generation_retention(),
     );
 
     let broadcaster = Arc::new(crate::mcp::notifications::NotificationBroadcaster::new(100));
@@ -1047,8 +1048,10 @@ async fn run_stdio_server(
         server
     };
 
-    // If watch mode is enabled, start the hot-reload watcher
-    if watch {
+    // Start the hot-reload watcher whenever the file watcher below runs.
+    // Without it the file watcher would keep writing into a generation that
+    // another process has replaced, and that GC may since have deleted.
+    if watch || config.file_watch.enabled {
         use crate::watcher::HotReloadWatcher;
         use std::time::Duration;
 
