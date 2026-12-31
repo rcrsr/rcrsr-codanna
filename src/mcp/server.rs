@@ -485,59 +485,76 @@ impl CodeIntelligenceServer {
         if let Some(paths) = &paths {
             let workspace_root = {
                 let indexer = self.facade.read().await;
-                indexer.settings().workspace_root.clone()
+                indexer
+                    .settings()
+                    .effective_root()
+                    .map(std::path::Path::to_path_buf)
             };
 
-            if let Some(workspace_root) = workspace_root {
-                // `canonicalize()` is a blocking syscall; offload the
-                // containment check to `spawn_blocking` to match the rest
-                // of this function, which never does blocking I/O directly
-                // on the async task (see the off-lock walk below).
-                let paths_to_check = paths.clone();
-                tokio::task::spawn_blocking(move || {
-                    let canonical_root = workspace_root.canonicalize().map_err(|e| {
+            // `canonicalize()` is a blocking syscall; offload the
+            // containment check to `spawn_blocking` to match the rest
+            // of this function, which never does blocking I/O directly
+            // on the async task (see the off-lock walk below).
+            let paths_to_check = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                // With no configured root, confine to the current directory
+                // rather than accepting any host path.
+                let (workspace_root, hint) = match workspace_root {
+                    Some(root) => (root, ""),
+                    None => (
+                        std::env::current_dir().map_err(|e| {
+                            McpError::new(
+                                ErrorCode::INTERNAL_ERROR,
+                                format!("Failed to read the current directory: {e}"),
+                                None,
+                            )
+                        })?,
+                        "; no `workspace_root` is configured, so paths are confined to the current directory; set `workspace_root` to widen this",
+                    ),
+                };
+
+                let canonical_root = workspace_root.canonicalize().map_err(|e| {
+                    McpError::new(
+                        ErrorCode::INTERNAL_ERROR,
+                        format!(
+                            "Failed to canonicalize workspace root {}: {e}",
+                            workspace_root.display()
+                        ),
+                        None,
+                    )
+                })?;
+
+                for path in &paths_to_check {
+                    let canonical = std::path::Path::new(path).canonicalize().map_err(|e| {
                         McpError::new(
-                            ErrorCode::INTERNAL_ERROR,
-                            format!(
-                                "Failed to canonicalize workspace root {}: {e}",
-                                workspace_root.display()
-                            ),
+                            ErrorCode::INVALID_PARAMS,
+                            format!("Invalid reindex path '{path}': {e}"),
                             None,
                         )
                     })?;
 
-                    for path in &paths_to_check {
-                        let canonical = std::path::Path::new(path).canonicalize().map_err(|e| {
-                            McpError::new(
-                                ErrorCode::INVALID_PARAMS,
-                                format!("Invalid reindex path '{path}': {e}"),
-                                None,
-                            )
-                        })?;
-
-                        if !canonical.starts_with(&canonical_root) {
-                            return Err(McpError::new(
-                                ErrorCode::INVALID_PARAMS,
-                                format!(
-                                    "Reindex path '{path}' is outside the workspace root ({}) and was rejected",
-                                    canonical_root.display()
-                                ),
-                                None,
-                            ));
-                        }
+                    if !canonical.starts_with(&canonical_root) {
+                        return Err(McpError::new(
+                            ErrorCode::INVALID_PARAMS,
+                            format!(
+                                "Reindex path '{path}' is outside the workspace root ({}) and was rejected{hint}",
+                                canonical_root.display()
+                            ),
+                            None,
+                        ));
                     }
+                }
 
-                    Ok(())
-                })
-                .await
-                .map_err(|e| {
-                    McpError::new(
-                        ErrorCode::INTERNAL_ERROR,
-                        format!("path containment check task panicked: {e}"),
-                        None,
-                    )
-                })??;
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| {
+                McpError::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("path containment check task panicked: {e}"),
+                    None,
+                )
+            })??;
         }
 
         // The 3-phase orchestration (brief write lock -> off-lock walk ->
@@ -986,11 +1003,8 @@ mod tests {
     /// path outside that root must be rejected with `INVALID_PARAMS` rather
     /// than being walked/parsed into the index. The existing
     /// `run_reindex_releases_write_lock_during_off_lock_walk` test above
-    /// uses `workspace_root: None`, which the containment check
-    /// intentionally skips (mirroring the existing path-normalization
-    /// no-op pattern elsewhere in the crate when no workspace root is
-    /// configured) and therefore never reaches the `canonicalize()`/
-    /// `starts_with()` check this test exercises.
+    /// passes no explicit paths and therefore never reaches the
+    /// `canonicalize()`/`starts_with()` check this test exercises.
     #[tokio::test]
     async fn run_reindex_rejects_explicit_path_outside_workspace_root() {
         let _serial_guard = REINDEX_TEST_SERIAL.lock().await;
@@ -1074,6 +1088,37 @@ mod tests {
             ErrorCode::INVALID_PARAMS,
             "expected INVALID_PARAMS for a nonexistent reindex path, got: {nonexistent_err:?}"
         );
+    }
+
+    /// Without a configured root, explicit paths are confined to the current
+    /// directory and the rejection says how to widen that.
+    #[tokio::test]
+    async fn test_run_reindex_without_workspace_root_rejects_outside_current_dir() {
+        let _serial_guard = REINDEX_TEST_SERIAL.lock().await;
+        let temp = tempfile::tempdir().expect("create temp root");
+        let outside = temp.path().join("outside.py");
+        std::fs::write(&outside, "def outside_symbol():\n    pass\n").expect("write fixture");
+
+        let settings = Settings {
+            index_path: temp.path().join("index"),
+            workspace_root: None,
+            ..Default::default()
+        };
+        let facade =
+            IndexFacade::new(Arc::new(settings)).expect("create facade over temp index dir");
+        let server = CodeIntelligenceServer::new(facade);
+
+        let err = server
+            .run_reindex(
+                Some(vec![outside.to_str().expect("utf8 path").to_string()]),
+                false,
+                false,
+            )
+            .await
+            .expect_err("a path outside the current directory must be rejected");
+
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "got: {err:?}");
+        assert!(err.message.contains("workspace_root"), "got: {err:?}");
     }
 
     /// A reindex over an unreadable explicit file reports it in

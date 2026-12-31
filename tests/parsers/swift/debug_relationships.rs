@@ -6,11 +6,16 @@ use codanna::parsing::swift::SwiftParser;
 use std::fs;
 use std::path::Path;
 
+/// Load the comprehensive Swift example file
+fn load_comprehensive_swift() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/swift/comprehensive.swift");
+    fs::read_to_string(path).expect("Failed to read examples/swift/comprehensive.swift")
+}
+
 #[test]
 #[ignore]
 fn debug_dump_swift_extends() {
-    let path = Path::new("examples/swift/comprehensive.swift");
-    let code = fs::read_to_string(path).expect("Failed to read file");
+    let code = load_comprehensive_swift();
     let mut parser = SwiftParser::new().expect("Failed to create parser");
 
     let extends = parser.find_extends(&code);
@@ -24,8 +29,7 @@ fn debug_dump_swift_extends() {
 #[test]
 #[ignore]
 fn debug_dump_swift_defines() {
-    let path = Path::new("examples/swift/comprehensive.swift");
-    let code = fs::read_to_string(path).expect("Failed to read file");
+    let code = load_comprehensive_swift();
     let mut parser = SwiftParser::new().expect("Failed to create parser");
 
     let defines = parser.find_defines(&code);
@@ -39,8 +43,7 @@ fn debug_dump_swift_defines() {
 #[test]
 #[ignore]
 fn debug_dump_swift_uses() {
-    let path = Path::new("examples/swift/comprehensive.swift");
-    let code = fs::read_to_string(path).expect("Failed to read file");
+    let code = load_comprehensive_swift();
     let mut parser = SwiftParser::new().expect("Failed to create parser");
 
     let uses = parser.find_uses(&code);
@@ -59,8 +62,7 @@ fn debug_dump_swift_uses() {
 #[test]
 #[ignore]
 fn debug_dump_swift_calls() {
-    let path = Path::new("examples/swift/comprehensive.swift");
-    let code = fs::read_to_string(path).expect("Failed to read file");
+    let code = load_comprehensive_swift();
     let mut parser = SwiftParser::new().expect("Failed to create parser");
 
     let calls = parser.find_calls(&code);

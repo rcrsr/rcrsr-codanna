@@ -401,6 +401,38 @@ fn load_current_or_recover(
     }
 }
 
+fn current_dir_is_home() -> bool {
+    let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    match (std::env::current_dir(), dirs::home_dir()) {
+        (Ok(cwd), Some(home)) => canonical(cwd) == canonical(home),
+        _ => false,
+    }
+}
+
+/// Auto-initialization for `index`. A repository root holding a config
+/// directory without a `settings.toml` (as `serve` leaves one) receives the
+/// settings, so that a run from a subdirectory does not start a second
+/// workspace there. Anywhere else the current directory is initialized, so a
+/// stray config directory higher up does not become a workspace.
+fn auto_init_workspace() {
+    let dir = Settings::workspace_root()
+        .filter(|root| root.join(".git").symlink_metadata().is_ok())
+        .map_or_else(std::env::current_dir, Ok);
+    let created = dir.map_err(Into::into).and_then(|dir| {
+        eprintln!("Initializing project configuration in {}", dir.display());
+        Settings::init_config_file_in(&dir, false)
+    });
+    match created {
+        Ok(path) => {
+            eprintln!("Created configuration file at: {}", path.display());
+        }
+        Err(e) => {
+            eprintln!("Warning: Could not create config file: {e}");
+            eprintln!("Using default configuration.");
+        }
+    }
+}
+
 /// Entry point with tokio async runtime.
 ///
 /// Handles config initialization, index loading/creation, and command dispatch.
@@ -424,29 +456,42 @@ async fn main() {
         && cli.config.is_none()
         && Settings::check_init().is_err()
     {
-        // Auto-initialize for index command
-        eprintln!("Initializing project configuration...");
-        match Settings::init_config_file(false) {
-            Ok(path) => {
-                eprintln!("Created configuration file at: {}", path.display());
-            }
-            Err(e) => {
-                eprintln!("Warning: Could not create config file: {e}");
-                eprintln!("Using default configuration.");
-            }
+        if !current_dir_is_home() {
+            auto_init_workspace();
+        } else if !Path::new(codanna::init::local_dir_name())
+            .join("settings.toml")
+            .exists()
+        {
+            // An existing file that fails to load is reported by the load below.
+            eprintln!(
+                "Error: the home directory has no codanna workspace. Run `codanna init` here to \
+                 create one, run `codanna index` from the project directory, or pass `--config`."
+            );
+            std::process::exit(codanna::io::ExitCode::GeneralError as i32);
         }
+    }
+
+    if let Some(config_path) = &cli.config
+        && !config_path.is_file()
+    {
+        eprintln!(
+            "Warning: --config {} is not a file; using default configuration.",
+            config_path.display()
+        );
     }
 
     // Load configuration
     let mut config = if let Some(config_path) = &cli.config {
-        Settings::load_from(config_path).unwrap_or_else(|e| {
+        let mut config = Settings::load_from(config_path).unwrap_or_else(|e| {
             eprintln!(
                 "Configuration error loading from {}: {}",
                 config_path.display(),
                 e
             );
             std::process::exit(codanna::io::ExitCode::ConfigError as i32);
-        })
+        });
+        config.adopt_config_workspace(config_path);
+        config
     } else {
         Settings::load().unwrap_or_else(|e| {
             eprintln!("Configuration error: {e}");
@@ -544,7 +589,13 @@ async fn main() {
 
     // Set up persistence based on config
     // Use global path resolution that handles --config properly
-    let index_path = codanna::init::resolve_index_path(&config, cli.config.as_deref());
+    // The config path is made absolute because the facade joins a relative
+    // index path onto `workspace_root`, not the current directory.
+    let absolute_config = cli
+        .config
+        .as_ref()
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
+    let index_path = codanna::init::resolve_index_path(&config, absolute_config.as_deref());
 
     // Update the config with the resolved index_path so SimpleIndexer uses the correct path
     config.index_path = index_path.clone();
@@ -1217,7 +1268,7 @@ async fn main() {
                         cli_config: cli.config.clone(),
                         dry_run_output,
                     },
-                    &mut config,
+                    &config,
                     &mut build,
                     sync_made_changes,
                 );

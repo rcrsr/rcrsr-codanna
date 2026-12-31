@@ -9,9 +9,8 @@ use tempfile::TempDir;
 
 #[test]
 fn test_config_relative_path_resolution() {
-    // Create a temp directory to simulate being outside the project
+    // The temp project is outside the directory the test process runs in
     let temp_dir = TempDir::new().unwrap();
-    let original_dir = std::env::current_dir().unwrap();
 
     // Create a fake project structure
     let project_dir = temp_dir.path().join("my_project");
@@ -52,27 +51,18 @@ enabled = true
         .save(&index_dir)
         .unwrap();
 
-    // Change to a different directory (simulating --config from outside)
-    std::env::set_current_dir(&temp_dir).unwrap();
-
     // Load settings as if using --config
     let settings = Settings::load_from(&settings_path).expect("Should load settings");
 
-    // The problem: index_path is relative but workspace_root is None
+    // Loading alone leaves index_path relative and workspace_root unset
     assert_eq!(settings.index_path, PathBuf::from(".codanna/index"));
     assert!(settings.workspace_root.is_none());
 
-    // This is what currently happens - persistence looks in wrong place
-    let wrong_persistence = IndexPersistence::new(settings.index_path.clone());
-    assert!(
-        !wrong_persistence.exists(),
-        "Should not find index at relative path from temp dir"
-    );
-
-    // Now test that our resolve_index_path function fixes this
+    // The test process runs outside the temp project, so the resolved path
+    // must come from the config file's location
     let resolved_path = codanna::init::resolve_index_path(&settings, Some(&settings_path));
 
-    // The resolved path should point to the project directory, not temp directory
+    // The resolved path points into the project that holds the config file
     assert_eq!(resolved_path, project_dir.join(".codanna/index"));
 
     // And persistence with the resolved path should find the index
@@ -81,7 +71,4 @@ enabled = true
         correct_persistence.exists(),
         "Should find index at correct resolved path"
     );
-
-    // Restore original directory
-    std::env::set_current_dir(original_dir).unwrap();
 }

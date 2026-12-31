@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// Load the comprehensive Swift example file
 fn load_comprehensive_swift() -> String {
-    let path = Path::new("examples/swift/comprehensive.swift");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/swift/comprehensive.swift");
     fs::read_to_string(path).expect("Failed to read examples/swift/comprehensive.swift")
 }
 

@@ -14,7 +14,7 @@ use crate::indexing::calculate_hash;
 use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Build the single, canonical WalkBuilder for every codanna file walk.
@@ -49,6 +49,11 @@ use std::sync::Arc;
 ///
 /// Returns [`IndexError::InvalidIgnorePattern`] when a pattern from
 /// `settings.indexing.ignore_patterns` fails to parse as a gitignore line.
+///
+/// With `settings.indexing.follow_links` enabled, returns
+/// [`IndexError::ConfigError`] when `settings.workspace_root` is set but
+/// cannot be resolved, and [`IndexError::FileRead`] when it is unset and
+/// `root` cannot be resolved.
 pub fn build_walker(settings: &Settings, root: &Path) -> IndexResult<WalkBuilder> {
     let mut builder = WalkBuilder::new(root);
     let follow_links = settings.indexing.follow_links;
@@ -75,13 +80,9 @@ pub fn build_walker(settings: &Settings, root: &Path) -> IndexResult<WalkBuilder
     // canonicalize to a descendant of this containment root. Only computed
     // when `follow_links` is set, since `follow_links(false)` never
     // descends into a symlinked directory (see `warn_if_skipped_symlink_dir`
-    // below) and symlinked files are simply not followed either.
-    let containment_root = if follow_links {
-        let base = settings.workspace_root.as_deref().unwrap_or(root);
-        base.canonicalize().ok()
-    } else {
-        None
-    };
+    // below), and every file walk keeps regular files only, which drops
+    // symlinked files.
+    let containment_root = resolve_containment_root(settings, root)?;
 
     if ignore_matcher.is_some() || containment_root.is_some() {
         builder.filter_entry(move |entry| {
@@ -103,17 +104,13 @@ pub fn build_walker(settings: &Settings, root: &Path) -> IndexResult<WalkBuilder
                 // check is always false exactly when this branch runs.
                 // `path_is_symlink()` reports whether the entry itself is a
                 // symlink regardless of `follow_links`.
-                if entry.path_is_symlink() {
-                    match entry.path().canonicalize() {
-                        Ok(canonical) if canonical.starts_with(containment_root) => {}
-                        _ => {
-                            tracing::warn!(
-                                "skipping symlink '{}' that escapes the workspace root",
-                                entry.path().display()
-                            );
-                            return false;
-                        }
-                    }
+                if entry.path_is_symlink() && !link_stays_inside(entry.path(), containment_root) {
+                    tracing::warn!(
+                        "skipping symlink '{}' that escapes the workspace root '{}'",
+                        entry.path().display(),
+                        containment_root.display()
+                    );
+                    return false;
                 }
             }
 
@@ -122,6 +119,116 @@ pub fn build_walker(settings: &Settings, root: &Path) -> IndexResult<WalkBuilder
     }
 
     Ok(builder)
+}
+
+/// Whether the target of `link` resolves to a descendant of `containment_root`.
+fn link_stays_inside(link: &Path, containment_root: &Path) -> bool {
+    link.canonicalize()
+        .is_ok_and(|canonical| canonical.starts_with(containment_root))
+}
+
+/// Whether the symlink rules of a walk from `walk_root` admit `path`, for
+/// files reached without a walk (watch events). `path` must be absolute.
+///
+/// Every component below the workspace root (or below `walk_root` when
+/// `path` is not under the workspace root) is checked, so a file behind a
+/// symlinked parent directory is judged like a symlinked file. With
+/// `follow_links` disabled any symlink rejects the path; otherwise each one
+/// must stay inside the same containment root the walk uses.
+///
+/// # Errors
+///
+/// As [`resolve_containment_root`]: an unresolvable containment root is an
+/// error, never an admission.
+pub(crate) fn admits_links(
+    settings: &Settings,
+    walk_root: &Path,
+    path: &Path,
+) -> IndexResult<bool> {
+    let containment_root = resolve_containment_root(settings, walk_root)?;
+    let anchor = settings
+        .workspace_root
+        .as_deref()
+        .filter(|workspace_root| path.starts_with(workspace_root))
+        .unwrap_or(walk_root);
+    let Ok(below_anchor) = path.strip_prefix(anchor) else {
+        return Ok(false);
+    };
+
+    let mut current = anchor.to_path_buf();
+    for component in below_anchor.components() {
+        current.push(component);
+        let is_link = std::fs::symlink_metadata(&current)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if is_link
+            && !containment_root
+                .as_deref()
+                .is_some_and(|root| link_stays_inside(&current, root))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The directory every followed symlink must stay inside: the canonical
+/// `settings.workspace_root`, or the canonical walk `root` when no workspace
+/// root is configured. `None` only when `follow_links` is disabled.
+///
+/// A configured root that cannot be resolved is an error rather than a
+/// fallback to `root`: walking without the configured boundary would index
+/// files the user meant to exclude.
+///
+/// # Errors
+///
+/// Returns [`IndexError::ConfigError`] when the configured workspace root
+/// cannot be resolved, or [`IndexError::FileRead`] when no workspace root is
+/// configured and `root` cannot be resolved.
+fn resolve_containment_root(settings: &Settings, root: &Path) -> IndexResult<Option<PathBuf>> {
+    if !settings.indexing.follow_links {
+        return Ok(None);
+    }
+
+    let canonical = match settings.workspace_root.as_deref() {
+        Some(workspace_root) => {
+            workspace_root
+                .canonicalize()
+                .map_err(|e| IndexError::ConfigError {
+                    reason: format!(
+                        "indexing.follow_links = true confines symlinks to workspace_root, \
+                         but workspace_root '{}' cannot be resolved: {e}. Set workspace_root \
+                         in settings.toml to the workspace's current path, or set \
+                         indexing.follow_links = false",
+                        workspace_root.display()
+                    ),
+                })?
+        }
+        None => root.canonicalize().map_err(|e| IndexError::FileRead {
+            path: root.to_path_buf(),
+            source: e,
+        })?,
+    };
+
+    Ok(Some(canonical))
+}
+
+/// Validates that the symlink containment root of a configured workspace can
+/// be resolved, without constructing a `WalkBuilder`. A no-op when
+/// `follow_links` is disabled or no `workspace_root` is configured.
+///
+/// For the same up-front use as [`validate_ignore_patterns`]: the failure is
+/// identical for every walk root, so it must not be reduced to a per-path
+/// warning.
+///
+/// # Errors
+///
+/// Returns [`IndexError::ConfigError`] when the configured workspace root
+/// cannot be resolved.
+pub(crate) fn validate_containment_root(settings: &Settings) -> IndexResult<()> {
+    match settings.workspace_root.as_deref() {
+        Some(workspace_root) => resolve_containment_root(settings, workspace_root).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// Compiles `settings.indexing.ignore_patterns` into a single in-memory
@@ -465,5 +572,49 @@ mod tests {
             first, second,
             "fingerprint must be deterministic for identical inputs"
         );
+    }
+
+    #[test]
+    fn test_follow_links_with_unresolvable_workspace_root_errors_naming_the_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let gone = temp_dir.path().join("moved-workspace");
+
+        let mut settings = Settings::default();
+        settings.indexing.follow_links = true;
+        settings.workspace_root = Some(gone.clone());
+
+        match build_walker(&settings, temp_dir.path()) {
+            Err(IndexError::ConfigError { reason }) => assert!(
+                reason.contains(&gone.display().to_string()),
+                "reason must name the unresolvable workspace_root: {reason}"
+            ),
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_follow_links_with_unset_workspace_root_and_missing_walk_root_errors() {
+        let temp_dir = TempDir::new().unwrap();
+        let missing = temp_dir.path().join("missing");
+
+        let mut settings = Settings::default();
+        settings.indexing.follow_links = true;
+        settings.workspace_root = None;
+
+        match build_walker(&settings, &missing) {
+            Err(IndexError::FileRead { path, .. }) => assert_eq!(path, missing),
+            other => panic!("expected FileRead, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_stale_workspace_root_is_accepted_when_links_are_not_followed() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let mut settings = Settings::default();
+        settings.indexing.follow_links = false;
+        settings.workspace_root = Some(temp_dir.path().join("moved-workspace"));
+
+        assert!(build_walker(&settings, temp_dir.path()).is_ok());
     }
 }

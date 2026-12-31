@@ -739,6 +739,94 @@ mod follow_links_tests {
     }
 
     #[test]
+    fn test_missing_workspace_root_with_follow_links_fails_the_index_run() {
+        let workspace = init_ignore_workspace("");
+        let outside = TempDir::new().expect("create outside-workspace temp dir");
+        std::fs::write(
+            outside.path().join("marker.py"),
+            "def w5_marker_unconfined():\n    pass\n",
+        )
+        .expect("write marker.py");
+
+        let src_dir = workspace.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        symlink(outside.path(), src_dir.join("escape_link")).expect("create escaping symlink");
+
+        // `index_path` is absolute so the stale workspace_root is never created.
+        let missing_root = workspace.path().join("moved-workspace");
+        let config = workspace.path().join(".codanna").join("settings.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "workspace_root = \"{}\"\nindex_path = \"{}\"\n\
+                 [semantic_search]\nenabled = false\n\
+                 [indexing]\nfollow_links = true\n",
+                missing_root.display(),
+                workspace.path().join(".codanna/index").display()
+            ),
+        )
+        .expect("write settings.toml");
+        let config = config.to_str().expect("utf-8 config path");
+
+        let (code, stdout, stderr) = run_cli(
+            workspace.path(),
+            &["--config", config, "index", "src", "--no-progress"],
+        );
+        assert_ne!(
+            code, 0,
+            "an unresolvable workspace_root must fail the run\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("workspace_root")
+                && stderr.contains(&missing_root.display().to_string()),
+            "the error must name workspace_root and its path\nstderr:\n{stderr}"
+        );
+
+        let (code, stdout, stderr) = run_cli(
+            workspace.path(),
+            &[
+                "--config",
+                config,
+                "retrieve",
+                "symbol",
+                "w5_marker_unconfined",
+                "--json",
+            ],
+        );
+        assert_ne!(
+            code, 0,
+            "nothing behind the escaping symlink may be indexed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn test_symlinked_file_outside_workspace_is_not_indexed_by_default() {
+        let workspace = init_ignore_workspace("");
+        let outside = TempDir::new().expect("create outside-workspace temp dir");
+        let target = outside.path().join("secret.py");
+        std::fs::write(&target, "def w5_marker_via_file_symlink():\n    pass\n")
+            .expect("write secret.py");
+
+        let src_dir = workspace.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        symlink(&target, src_dir.join("leak.py")).expect("create file symlink");
+
+        let (code, stdout, stderr) = run_cli(workspace.path(), &["index", "src", "--no-progress"]);
+        assert_eq!(
+            code, 0,
+            "index should succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+
+        let (found, sym_stdout, sym_stderr) =
+            symbol_is_indexed(workspace.path(), "w5_marker_via_file_symlink");
+        assert!(
+            !found,
+            "a file symlink must not be indexed when follow_links is disabled\
+             \nstdout:\n{sym_stdout}\nstderr:\n{sym_stderr}"
+        );
+    }
+
+    #[test]
     fn root_symlink_is_walked_even_when_follow_links_disabled() {
         let workspace = prepare_symlink_workspace(false);
 

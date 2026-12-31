@@ -194,19 +194,17 @@ pub struct CapturedExit {
 /// forever, for a server that never exits during this process's lifetime).
 pub type SpawnExitSlot = Arc<Mutex<Option<CapturedExit>>>;
 
-/// Resolve the workspace root to key discovery off of: prefer the already
-/// -resolved `Settings::workspace_root`, falling back to walking up from the
-/// current directory for a `.codanna` directory.
+/// Resolve the workspace root to key discovery off of: the settings' own root
+/// (`Settings::effective_root`), falling back to the repository-bounded walk up
+/// from the current directory for a `.codanna` directory.
 ///
-/// The `.or_else(Settings::workspace_root)` fallback is load-bearing, not
-/// defensive: `Settings::load_from` (the `--config` code path) does not
-/// populate `workspace_root`, unlike `Settings::load`. A helper that reads
-/// only `config.workspace_root` would introduce a divergence in exactly the
-/// `--config` case, so both fields must be considered here.
+/// The fallback is load-bearing: `Settings::load_from` (the `--config` code
+/// path) does not populate `workspace_root`, unlike `Settings::load`, and only
+/// a file inside a `.codanna` directory names its own workspace.
 pub(crate) fn resolve_workspace_root(config: &Settings) -> Option<PathBuf> {
     config
-        .workspace_root
-        .clone()
+        .effective_root()
+        .map(Path::to_path_buf)
         .or_else(Settings::workspace_root)
 }
 
@@ -1111,10 +1109,11 @@ pub async fn discover_or_spawn(
     // right to create one.
     //
     // Guard 1: never spawn into an unconfigured tree. `Settings::workspace_root`
-    // walks up for a `.codanna` *directory* and does not require the directory to
-    // hold a `settings.toml`, so a bare or leftover `.codanna/` would otherwise
-    // resolve as a workspace root and get a server (and an index) it never asked
-    // for. Require a real config before creating anything.
+    // walks up, within the repository, for a `.codanna` *directory* and (HOME
+    // aside) does not require it to hold a `settings.toml`, so a bare or
+    // leftover `.codanna/` would otherwise resolve as a workspace root and get
+    // a server (and an index) it never asked for. Require a real config before
+    // creating anything.
     let config_path = codanna_dir.join("settings.toml");
     if !config_path.is_file() {
         return Err(DiscoveryError::NoConfiguration {

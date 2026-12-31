@@ -131,17 +131,16 @@ fn test_typescript_behavior_add_import() {
     // Test that TypeScriptBehavior enhances imports when project rules are available
     // Using test fixtures to provide a proper isolated test environment
 
-    use std::env;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
 
-    // Setup: Create a temporary .codanna directory for the test
-    let test_codanna_dir = PathBuf::from(".codanna_test");
-    let resolver_dir = test_codanna_dir.join("index").join("resolvers");
+    let workspace = TempDir::new().expect("Failed to create temp dir");
+    let resolver_dir = workspace.path().join(".codanna/index/resolvers");
     fs::create_dir_all(&resolver_dir).expect("Failed to create test resolver directory");
 
     // Get the absolute path to our test fixture
-    let test_fixture_path = Path::new("tests/fixtures/typescript_alias_test")
+    let test_fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/typescript_alias_test")
         .canonicalize()
         .expect("Test fixture directory not found");
     let tsconfig_path = test_fixture_path.join("tsconfig.json");
@@ -178,23 +177,8 @@ fn test_typescript_behavior_add_import() {
     let rules_path = resolver_dir.join("typescript_resolution.json");
     fs::write(&rules_path, test_rules).expect("Failed to write test resolution rules");
 
-    // Temporarily change working directory to use our test .codanna
-    let original_dir = env::current_dir().expect("Failed to get current directory");
-
-    // Create a test workspace directory
-    let test_workspace = PathBuf::from("test_workspace");
-    fs::create_dir_all(&test_workspace).ok();
-
-    // Move our test .codanna to the test workspace
-    let test_workspace_codanna = test_workspace.join(".codanna");
-    if test_workspace_codanna.exists() {
-        fs::remove_dir_all(&test_workspace_codanna).ok();
-    }
-    fs::rename(&test_codanna_dir, &test_workspace_codanna)
-        .expect("Failed to move test .codanna directory");
-
-    // Change to test workspace
-    env::set_current_dir(&test_workspace).expect("Failed to change to test workspace");
+    // Change to the workspace so the behavior reads its .codanna
+    let _cwd = crate::CwdGuard::enter(workspace.path());
 
     // Now create the behavior - it will find .codanna in the current directory
     let behavior = TypeScriptBehavior::new();
@@ -215,12 +199,6 @@ fn test_typescript_behavior_add_import() {
 
     // Get imports back
     let imports = behavior.get_imports_for_file(file_id);
-
-    // Restore original directory
-    env::set_current_dir(&original_dir).expect("Failed to restore directory");
-
-    // Clean up test directories
-    fs::remove_dir_all(&test_workspace).ok();
 
     // Verify the import was stored and enhanced
     assert_eq!(imports.len(), 1, "Should have exactly one import");
@@ -247,6 +225,7 @@ fn test_typescript_behavior_add_import() {
 
 #[test]
 fn test_resolution_with_project_rules() {
+    let _cwd = crate::CwdGuard::hold();
     // Test that resolution works when project rules are available
     // This tests the load_project_rules_for_file path
 

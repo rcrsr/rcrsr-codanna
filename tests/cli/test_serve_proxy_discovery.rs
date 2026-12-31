@@ -434,6 +434,65 @@ impl Drop for Reaper {
     }
 }
 
+/// The backing server runs in the workspace root, so a `--config` relative to
+/// the proxy's own directory must reach it as an absolute path.
+#[test]
+fn relative_config_reaches_the_backing_server_as_an_absolute_path() {
+    let workspace = prepare_workspace();
+    let _reaper = Reaper(workspace.path().to_path_buf());
+    let repo = workspace.path().join("child");
+    std::fs::create_dir_all(repo.join(".git")).expect("create child repository");
+    let test_home = workspace.path().join(".home");
+    std::fs::create_dir_all(&test_home).expect("create test home");
+
+    let mut proxy = Command::new(codanna_binary())
+        .args(["serve", "--proxy", "--config", "../.codanna/settings.toml"])
+        .current_dir(&repo)
+        .env("HOME", &test_home)
+        .env("XDG_CONFIG_HOME", &test_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codanna serve --proxy");
+    let (pid, _port) = await_upstream(&mut proxy);
+
+    let target = Pid::from_u32(pid);
+    let mut sys = System::new().expect("process table readable");
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    let cmd = sys.process(target).map(|process| process.cmd().to_vec());
+
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+
+    let cmd = cmd.expect("backing server should be running");
+    let forwarded = cmd
+        .iter()
+        .position(|arg| arg == OsStr::new("--config"))
+        .and_then(|at| cmd.get(at + 1))
+        .map(Path::new)
+        .unwrap_or_else(|| panic!("no --config forwarded: {cmd:?}"));
+    assert!(forwarded.is_absolute(), "{cmd:?}");
+    assert_eq!(
+        forwarded.canonicalize().expect("forwarded config exists"),
+        workspace
+            .path()
+            .join(".codanna/settings.toml")
+            .canonicalize()
+            .expect("canonical settings path"),
+    );
+    assert_eq!(
+        codanna::serve_discovery::read_record(&workspace.path().join(".codanna"))
+            .map(|record| record.pid),
+        Some(pid),
+        "the record belongs to the workspace owning the config file"
+    );
+}
+
 #[test]
 fn two_concurrent_proxies_share_one_backing_http_server() {
     let workspace = prepare_workspace();

@@ -1,14 +1,23 @@
 //! Config file initialization: settings.toml generation with comments, .codannaignore.
 
 use super::Settings;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl Settings {
-    /// Create a default settings file with helpful comments
+    /// Create a default settings file in the current directory
     pub fn init_config_file(force: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Self::init_config_file_in(&std::env::current_dir()?, force)
+    }
+
+    /// Create a default settings file with helpful comments, making `root` a
+    /// workspace
+    pub fn init_config_file_in(
+        root: &Path,
+        force: bool,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         // Use configurable directory name from init module
-        let local_dir = crate::init::local_dir_name();
-        let config_path = PathBuf::from(local_dir).join("settings.toml");
+        let local_dir = root.join(crate::init::local_dir_name());
+        let config_path = local_dir.join("settings.toml");
 
         if !force && config_path.exists() {
             return Err("Configuration file already exists. Use --force to overwrite".into());
@@ -20,7 +29,7 @@ impl Settings {
         }
 
         // Create settings with project-specific values
-        let settings = Settings::for_init()?;
+        let settings = Settings::for_init(root)?;
 
         // Convert to TOML
         let toml_string = toml::to_string_pretty(&settings)?;
@@ -40,14 +49,14 @@ impl Settings {
         }
 
         // Create default .codannaignore file
-        Self::create_default_ignore_file(force)?;
+        Self::create_default_ignore_file(root, force)?;
 
         // Initialize global directories and symlink
         crate::init::init_global_dirs()?;
 
         // Try to create symlink, but don't fail if it doesn't work (Windows privileges)
         // The symlink is optional since we use with_cache_dir() API in fastembed 5.0+
-        if let Err(e) = crate::init::create_fastembed_symlink() {
+        if let Err(e) = crate::init::create_fastembed_symlink(root) {
             eprintln!("Note: Could not create model cache symlink: {e}");
             eprintln!("      This is normal on Windows without Developer Mode enabled.");
             eprintln!("      Models will be managed via cache directory API instead.");
@@ -58,16 +67,13 @@ impl Settings {
         // `tantivy/`, and `semantic/` subdirectories on first build; init
         // must not pre-create them ahead of a generation existing to claim
         // them.
-        let index_path = PathBuf::from(crate::init::local_dir_name()).join("index");
-        std::fs::create_dir_all(&index_path)?;
+        std::fs::create_dir_all(local_dir.join("index"))?;
 
         // Check if project is already registered (by path in registry or by local file)
-        let local_dir = crate::init::local_dir_name();
-        let project_id_path = PathBuf::from(local_dir).join(".project-id");
-        let project_path = std::env::current_dir()?;
+        let project_id_path = local_dir.join(".project-id");
 
         // Always use register_or_update which checks for existing projects by path
-        let project_id = crate::init::ProjectRegistry::register_or_update_project(&project_path)?;
+        let project_id = crate::init::ProjectRegistry::register_or_update_project(root)?;
 
         // Check if we need to update the local .project-id file
         if project_id_path.exists() {
@@ -482,8 +488,11 @@ impl Settings {
     }
 
     /// Create a default .codannaignore file with helpful patterns
-    fn create_default_ignore_file(force: bool) -> Result<(), Box<dyn std::error::Error>> {
-        let ignore_path = PathBuf::from(".codannaignore");
+    fn create_default_ignore_file(
+        root: &Path,
+        force: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ignore_path = root.join(".codannaignore");
 
         if !force && ignore_path.exists() {
             println!("Found existing .codannaignore file");

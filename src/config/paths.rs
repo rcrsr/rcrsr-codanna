@@ -4,7 +4,7 @@ use super::Settings;
 use std::path::{Path, PathBuf};
 
 /// Make a (possibly CWD-relative) path absolute; keep it as-is on failure.
-fn absolutize(path: &Path) -> PathBuf {
+pub(crate) fn absolutize(path: &Path) -> PathBuf {
     std::path::absolute(path)
         .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
         .unwrap_or_else(|_| path.to_path_buf())
