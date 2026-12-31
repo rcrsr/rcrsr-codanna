@@ -1031,6 +1031,7 @@ impl UnifiedWatcher {
             let settings = Arc::clone(&settings);
             let root_owned = root.clone();
             let scopes_for_walk = scopes.clone();
+            let index_root = index_root.clone();
             #[cfg(test)]
             let walk_count = Arc::clone(&self.walk_count);
             let handle = tokio::task::spawn_blocking(move || {
@@ -1044,7 +1045,29 @@ impl UnifiedWatcher {
                 scopes.dedup();
                 #[cfg(test)]
                 walk_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                IndexFacade::discoverable_entries_for(&settings, &root_owned, &scopes)
+                IndexFacade::discoverable_entries_for(&settings, &root_owned, &scopes).map(
+                    |(mut dirs, mut files)| {
+                        // Index storage is never watched content, ignore rules
+                        // or not. An index root that is the walked root or an
+                        // ancestor of it would drop the whole tree, so only
+                        // then is it kept. One outside the walked root is still
+                        // reachable through a followed link, which only the
+                        // canonical path reveals.
+                        if !root_owned.starts_with(&index_root) {
+                            let follow_links = settings.indexing.follow_links;
+                            let outside_index = |path: &PathBuf| {
+                                !path.starts_with(&index_root)
+                                    && !(follow_links
+                                        && path.canonicalize().is_ok_and(|canonical| {
+                                            canonical.starts_with(&index_root)
+                                        }))
+                            };
+                            dirs.retain(outside_index);
+                            files.retain(outside_index);
+                        }
+                        (dirs, files)
+                    },
+                )
             });
             tasks.push((root, scopes, handle));
         }
@@ -1084,27 +1107,10 @@ impl UnifiedWatcher {
                 }
             };
 
-            // Index storage is never watched content, ignore rules or not. An
-            // index root that is the walked root or an ancestor of it would
-            // drop the whole tree, so only then is it kept. One outside the
-            // walked root is still reachable through a followed link, which
-            // only the canonical path reveals.
-            let excluded = (!root.starts_with(&index_root)).then_some(&index_root);
-            let follow_links = settings.indexing.follow_links;
-
             // A pruned directory keeps its registry entry, so a recreated one
             // is offered again on admission, not on registry novelty.
             let new_dirs: Vec<_> = dirs
                 .into_iter()
-                .filter(|dir| {
-                    !excluded.is_some_and(|index| {
-                        dir.starts_with(index)
-                            || (follow_links
-                                && dir
-                                    .canonicalize()
-                                    .is_ok_and(|canonical| canonical.starts_with(index)))
-                    })
-                })
                 .filter(|dir| {
                     self.registry.add_watch_dir(dir.clone())
                         || (self.recursive_roots && !self.admitted_dirs.contains(dir))
@@ -1522,9 +1528,16 @@ impl UnifiedWatcher {
                 if added.is_empty() && removed.is_empty() {
                     return Ok(());
                 }
+                // Repair a missing or damaged `current` first: that can wait
+                // for another process's GC or publish, which must not happen
+                // while the facade lock is held.
+                let index_path = self.facade.read().await.settings().index_path.clone();
+                let probe = crate::IndexPersistence::new(index_path.clone());
+                if let Err(e) = tokio::task::spawn_blocking(move || probe.exists()).await {
+                    tracing::warn!("[{handler_name}] index check failed: {e}");
+                }
                 let mut indexer = self.facade.write().await;
-                let persistence =
-                    crate::IndexPersistence::new(indexer.settings().index_path.clone());
+                let persistence = crate::IndexPersistence::new(index_path);
                 if !added.is_empty() {
                     crate::log_event!("config", "adding directories", "{}", added.len());
                     for path in &added {
@@ -1618,7 +1631,7 @@ impl UnifiedWatcher {
                         tracing::warn!("  settings merge: {e}");
                     }
                 }
-                match persistence.load_facade(Arc::new(merged)) {
+                match persistence.load_facade_without_recovery(Arc::new(merged)) {
                     // Through `swap_in_locked` so the reindex gate carries
                     // over and semantic search re-attaches; no broadcast
                     // here, the arm sends `IndexReloaded` once below.
@@ -5243,10 +5256,34 @@ mod tests_v013 {
             let new = root.join("new");
             let sub = new.join("sub");
             let alias = new.join("alias");
+            let plain = new.join("plain");
+            let shared = workspace.join("shared");
             std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir_all(&shared).unwrap();
+            for file in [
+                index.join("gen/1/a.py"),
+                index.join("b.py"),
+                shared.join("c.py"),
+            ] {
+                std::fs::write(file, "def f():\n    pass\n").unwrap();
+            }
             std::os::unix::fs::symlink(&index, &alias).unwrap();
+            std::os::unix::fs::symlink(index.join("b.py"), sub.join("b.py")).unwrap();
+            // Control: links to anything but the index are still followed.
+            std::os::unix::fs::symlink(&shared, &plain).unwrap();
 
+            watcher.debouncer = Debouncer::new(0);
             settle_created_dir(&mut watcher, &new).await;
+
+            assert!(
+                watcher.admitted_dirs.contains(&plain),
+                "{case}: link to an ordinary directory not admitted"
+            );
+            assert_eq!(
+                watcher.debouncer.take_ready(),
+                [plain.join("c.py")],
+                "{case}: only files outside the index may be queued"
+            );
 
             assert!(
                 watcher.admitted_dirs.contains(&sub),

@@ -2614,9 +2614,9 @@ fn wait_at_mid_walk_barrier_for_test(semantic_dir: &Path) {
 ///   - Scoped reindex: unchanged -- a brief write lock on the live facade to
 ///     record newly indexed directories via [`IndexFacade::add_indexed_path`].
 ///
-/// `cancellation`, when provided, is checked once, as the first statement
-/// inside phase 3's publish `spawn_blocking` closure, strictly before
-/// [`IndexPersistence::publish_into_facade`] runs. If cancelled, `build` (the
+/// `cancellation`, when provided, is checked inside phase 3's publish
+/// `spawn_blocking` closure: before the publish starts, and again once it holds
+/// the GC and publish locks, before `current` moves. If cancelled, `build` (the
 /// generation's `BUILDING` guard) drops without publishing -- a clean orphan
 /// -- and this function returns [`IndexError::ReindexCancelled`] instead of
 /// swapping a new facade in. This is the shutdown seam: the watcher's
@@ -2959,49 +2959,26 @@ pub(crate) async fn reindex_locked(
             }
 
             let persistence = IndexPersistence::new(build.index_layout().root().to_path_buf());
-            let cancel = cancellation.clone();
-            // `publish_into_facade` performs blocking Tantivy/filesystem IO
-            // (save, manifest write, CAS rename, trailing gc). The
-            // cancellation check is the first statement in this closure --
-            // strictly before that IO starts -- so an abort of the task
-            // driving this future (which drops the outer future at whatever
-            // `.await` it is suspended at, but leaves this `spawn_blocking`
-            // closure running to completion regardless, per
-            // `spawn_blocking`'s documented behavior) cannot land a
-            // compare-and-swap that flips `current` to a new served
-            // generation after the awaiting continuation (`swap_in` below)
-            // has stopped being polled. When cancelled, `build` -- moved
-            // into this closure -- simply drops here: the generation's
-            // `BUILDING` guard is released, `current` is never touched, and
-            // a later `gc()` reclaims the orphaned directory.
+            // Publishing does blocking Tantivy/filesystem IO and may wait for
+            // a running GC. Aborting the task that drives this future drops
+            // the future but leaves this closure running, so the publish
+            // itself checks the token: before it starts, and again once it
+            // holds the locks. A cancelled build is dropped unpublished and a
+            // later `gc()` reclaims it.
             //
-            // Residual window: if cancellation lands *after* this check
-            // passes but *during* `publish_into_facade`'s own IO, the CAS
-            // still completes. This is accepted, not closed: the walk phase
-            // is multi-second while the CAS itself is sub-millisecond, so
-            // the harm is a complete, valid generation published during
-            // shutdown -- never corruption. Closing this fully would require
-            // threading the token into `publish_into_facade`
-            // (`src/storage/persistence.rs`), which is out of scope here.
-            let published = tokio::task::spawn_blocking(move || {
-                if cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
-                    return Ok::<_, IndexError>(None);
-                }
-                persistence.publish_into_facade(build).map(Some)
+            // Residual window: a cancellation after the second check still
+            // publishes. Only the marker removal and the `current` rename
+            // remain by then, and the result is a complete, valid generation.
+            let (_, new_facade) = tokio::task::spawn_blocking(move || {
+                persistence.publish_into_facade_unless_cancelled(build, cancellation.as_ref())
             })
             .await
             .map_err(map_reindex_join_error)??;
 
-            match published {
-                Some((_, new_facade)) => {
-                    // The reindex permit (`_reindex_permit`, still in scope)
-                    // stays held through this swap, so no concurrent
-                    // `reindex_locked` call can observe the facade
-                    // mid-swap.
-                    IndexFacade::swap_in(facade, new_facade, broadcaster).await;
-                }
-                None => return Err(IndexError::ReindexCancelled),
-            }
+            // The reindex permit (`_reindex_permit`, still in scope) stays
+            // held through this swap, so no concurrent `reindex_locked` call
+            // can observe the facade mid-swap.
+            IndexFacade::swap_in(facade, new_facade, broadcaster).await;
         }
         None => {
             // Scoped reindex, unchanged: brief write lock on the live

@@ -116,11 +116,15 @@ impl IndexLayout {
     /// Block until this process holds every lock a `current` writer needs,
     /// creating the index root if it does not exist.
     ///
-    /// Takes `gc.lock`, then `publish.lock`. Not re-entrant: the holder must
-    /// not call [`migrate_flat_layout`], [`resolve_current`],
+    /// Takes `gc.lock`, then `publish.lock`. Not re-entrant: the holder would
+    /// wait on itself forever in any call that takes either lock. Those are
+    /// this function, [`migrate_flat_layout`], [`resolve_current`],
     /// [`resolve_current_with_recovery`],
-    /// [`IndexFacade::new`](crate::indexing::facade::IndexFacade::new) or
-    /// publish, each of which may take these locks itself.
+    /// [`IndexFacade::new`](crate::indexing::facade::IndexFacade::new), and on
+    /// [`IndexPersistence`](crate::storage::persistence::IndexPersistence)
+    /// `exists`, `current_metadata`, `load_facade`, `load_facade_lite`,
+    /// `open_build`, the `publish` family and the `*_current_checked` saves. GC
+    /// does not wait; it skips its pass.
     pub(crate) fn lock_current(&self) -> IndexResult<CurrentLock> {
         fs::create_dir_all(&self.root).map_err(|e| IndexError::FileWrite {
             path: self.root.clone(),

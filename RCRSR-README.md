@@ -797,7 +797,7 @@ catch-up reindex automatically:
   onto a new generation. Ordinary file events during the walk do not re-fire
   it; they are handled per file. The index directory is never added to the
   watch set, even without an ignore rule or when a followed symlink points to
-  it. On macOS the recursive watch on the root still delivers its events, and
+  it, and files found there are not queued for indexing. On macOS the recursive watch on the root still delivers its events, and
   the watcher discards them. If `index_path` is `.codanna` itself, that
   directory stays watched for `settings.toml`; its index files do not trigger a
   catch-up. On macOS, where the whole root is watched, a rescan that names only

@@ -736,47 +736,25 @@ pub fn run_rollback(config: &Settings, id: Option<String>) {
         }
     };
 
-    // Also hold `gc.lock` for this whole selection/validate/publish window:
-    // `gc()` deletes a `Previous` generation once it exceeds the configured
-    // age cutoff or falls beyond the configured count cap (see
-    // `storage::generation::RetentionPolicy`), and it already
-    // no-ops (`skipped_locked`) rather than blocking when the lock is held
-    // elsewhere -- so blocking-acquiring it here, before `target` is even
-    // validated, closes the window where a concurrent `codanna index --gc`
-    // could delete the exact generation rollback just selected before
-    // `write_current` below finishes pointing `current` at it.
-    let gc_lock_path = layout.gc_lock();
-    let gc_lock_file = match generation::lock_exclusive(&gc_lock_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!(
-                "Error: failed to acquire gc lock {}: {e}",
-                gc_lock_path.display()
-            );
+    let refuse_if_damaged = || {
+        if let Err(e) = generation::validate_generation(&layout, &target) {
+            eprintln!("Error: refusing to roll back to a damaged generation: {e}");
             std::process::exit(1);
         }
     };
+    // Checked before locking too, because locking creates the index root.
+    refuse_if_damaged();
 
-    if let Err(e) = generation::validate_generation(&layout, &target) {
-        eprintln!("Error: refusing to roll back to a damaged generation: {e}");
-        std::process::exit(1);
-    }
-
-    // Hold the same `publish_lock` `IndexPersistence::publish` uses around
-    // its own read-current/write-current sequence: `write_current`'s
-    // compare-and-swap is only atomic with respect to other holders of this
-    // lock, not an unlocked reader-then-writer racing a concurrent publish.
-    let lock_path = layout.publish_lock();
-    let lock_file = match generation::lock_exclusive(&lock_path) {
-        Ok(f) => f,
+    // Keeps a concurrent GC from deleting `target`, and a concurrent publish
+    // from moving `current`, until the pointer is written.
+    let lock = match layout.lock_current() {
+        Ok(lock) => lock,
         Err(e) => {
-            eprintln!(
-                "Error: failed to acquire publish lock {}: {e}",
-                lock_path.display()
-            );
+            eprintln!("Error: failed to lock the index: {e}");
             std::process::exit(1);
         }
     };
+    refuse_if_damaged();
 
     let old_current = match layout.read_current() {
         Ok(current) => current,
@@ -791,8 +769,7 @@ pub fn run_rollback(config: &Settings, id: Option<String>) {
         std::process::exit(1);
     }
 
-    let _ = lock_file.unlock();
-    let _ = gc_lock_file.unlock();
+    drop(lock);
 
     let old_txt = old_current
         .as_ref()

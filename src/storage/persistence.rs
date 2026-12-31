@@ -9,13 +9,14 @@ use crate::storage::generation::layout::{self, free_space_preflight_against};
 use crate::storage::generation::markers::{Building, Complete};
 use crate::storage::generation::{
     GenerationId, clone_generation, gc_logged, generation_size, lock_exclusive,
-    migrate_flat_layout, resolve_current,
+    migrate_flat_layout, resolve_current, validate_generation,
 };
 use crate::storage::{DataSource, IndexLayout, IndexMetadata};
 use crate::{IndexError, IndexResult, Settings};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Root used for ignore-fingerprint file lookups (`.gitignore`,
 /// `.codannaignore`, `.git/info/exclude`): the workspace root when known,
@@ -133,6 +134,25 @@ impl IndexPersistence {
         self.load_facade_impl(settings, false)
     }
 
+    /// [`Self::load_facade`] without migration or pointer recovery, so it
+    /// never waits for the GC or publish lock: for callers that hold a facade
+    /// lock. A missing or damaged `current` is an error; repair it with
+    /// [`Self::exists`] before taking that lock.
+    #[must_use = "Load errors should be handled appropriately"]
+    pub(crate) fn load_facade_without_recovery(
+        &self,
+        settings: Arc<Settings>,
+    ) -> IndexResult<IndexFacade> {
+        let id = self
+            .layout
+            .read_current()?
+            .ok_or_else(|| IndexError::GenerationNotFound {
+                id: "current".to_string(),
+            })?;
+        validate_generation(&self.layout, &id)?;
+        self.load_generation(settings, id, true)
+    }
+
     /// Save `metadata` as `index.meta` inside `gen_dir` (a generation
     /// directory under this persistence's [`IndexLayout`]), then
     /// best-effort refresh the project registry.
@@ -163,6 +183,17 @@ impl IndexPersistence {
             .ok_or_else(|| IndexError::GenerationNotFound {
                 id: "current".to_string(),
             })?;
+        self.load_generation(settings, id, load_semantic)
+    }
+
+    /// Open the already-resolved generation `id` and restore its persisted
+    /// state.
+    fn load_generation(
+        &self,
+        settings: Arc<Settings>,
+        id: GenerationId,
+        load_semantic: bool,
+    ) -> IndexResult<IndexFacade> {
         let gen_dir = self.layout.gen_dir(&id);
 
         // Load metadata to understand data sources
@@ -411,6 +442,24 @@ impl IndexPersistence {
         &self,
         build: BuildFacade,
     ) -> IndexResult<(GenerationId, IndexFacade)> {
+        self.publish_into_facade_unless_cancelled(build, None)
+    }
+
+    /// Same as [`Self::publish_into_facade`], but returns
+    /// [`IndexError::ReindexCancelled`] without moving `current` if
+    /// `cancellation` is cancelled before the publish starts or by the time it
+    /// holds the GC and publish locks. The build is then left orphaned, like a
+    /// superseded one, for a later GC pass.
+    pub(crate) fn publish_into_facade_unless_cancelled(
+        &self,
+        build: BuildFacade,
+        cancellation: Option<&CancellationToken>,
+    ) -> IndexResult<(GenerationId, IndexFacade)> {
+        let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+        if cancelled() {
+            return Err(IndexError::ReindexCancelled);
+        }
+
         let BuildFacade {
             facade,
             guard,
@@ -442,6 +491,11 @@ impl IndexPersistence {
         // publisher or rollback, rather than skipping as `gc` does for its
         // best-effort pass.
         let lock = self.layout.lock_current()?;
+
+        // Checked again because the wait above lasts as long as a GC pass.
+        if cancelled() {
+            return Err(IndexError::ReindexCancelled);
+        }
 
         let observed = self.layout.read_current()?;
         let cas_result = if parent.is_some() && observed != parent {
@@ -1271,6 +1325,84 @@ mod tests {
         let reloaded = persistence.load_facade_lite(settings).expect("reload");
         let paths: Vec<PathBuf> = reloaded.get_indexed_paths().iter().cloned().collect();
         assert_eq!(paths, new_paths);
+    }
+
+    #[test]
+    fn test_publish_cancelled_while_waiting_for_gc_leaves_current_alone() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = settings_for(&temp_dir);
+        let base = persistence
+            .open_build(settings.clone(), BuildMode::Fresh)
+            .expect("open base build");
+        let served = persistence.publish(base).expect("publish base");
+        let build = persistence
+            .open_build(settings, BuildMode::CloneCurrent)
+            .expect("open build");
+        let manifest = persistence.layout.complete_marker(build.generation_id());
+        let token = CancellationToken::new();
+
+        let gc_lock = lock_exclusive(&persistence.layout.gc_lock()).expect("hold gc.lock");
+        let (waited, published) = std::thread::scope(|scope| {
+            let publisher = scope.spawn(|| {
+                persistence
+                    .publish_into_facade_unless_cancelled(build, Some(&token))
+                    .map(|(id, _)| id)
+            });
+            // The manifest is the last write before the lock, so the first
+            // cancellation check has passed once it exists.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !manifest.is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let waited = manifest.is_file();
+            token.cancel();
+            // Released before any assertion: a panic here would hang the join.
+            drop(gc_lock);
+            (waited, publisher.join().expect("publisher thread"))
+        });
+
+        assert!(waited, "publish never reached the lock");
+        assert!(
+            matches!(published, Err(IndexError::ReindexCancelled)),
+            "expected ReindexCancelled, got {published:?}"
+        );
+        assert_eq!(persistence.layout.read_current().unwrap(), Some(served));
+    }
+
+    #[test]
+    fn test_load_without_recovery_does_not_wait_for_the_locks() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = settings_for(&temp_dir);
+        let build = persistence
+            .open_build(settings.clone(), BuildMode::Fresh)
+            .expect("open build");
+        let served = persistence.publish(build).expect("publish");
+        let current = persistence.layout.root().join("current");
+
+        let gc_lock = lock_exclusive(&persistence.layout.gc_lock()).expect("hold gc.lock");
+        let loaded = persistence
+            .load_facade_without_recovery(settings.clone())
+            .map(|f| f.generation_id().clone());
+        std::fs::write(&current, "torn\n").expect("tear current");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let torn = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = persistence.load_facade_without_recovery(settings);
+                let _ = tx.send(result.map(|f| f.generation_id().clone()));
+            });
+            let torn = rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(gc_lock);
+            torn
+        });
+
+        assert_eq!(loaded.expect("load a valid current"), served);
+        let torn = torn.expect("the load waited for gc.lock");
+        assert!(
+            matches!(torn, Err(IndexError::GenerationNotFound { .. })),
+            "expected GenerationNotFound, got {torn:?}"
+        );
     }
 
     #[test]
