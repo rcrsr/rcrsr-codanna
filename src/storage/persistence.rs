@@ -8,8 +8,8 @@ use crate::indexing::walk_config;
 use crate::storage::generation::layout::{self, free_space_preflight_against};
 use crate::storage::generation::markers::{Building, Complete};
 use crate::storage::generation::{
-    GenerationId, clone_generation, gc_logged, generation_size, migrate_flat_layout,
-    resolve_current,
+    GenerationId, clone_generation, gc_logged, generation_size, lock_exclusive,
+    migrate_flat_layout, resolve_current,
 };
 use crate::storage::{DataSource, IndexLayout, IndexMetadata};
 use crate::{IndexError, IndexResult, Settings};
@@ -48,7 +48,8 @@ pub enum BuildMode {
     /// Start from nothing: an empty generation with no parent.
     Fresh,
     /// Seed the new generation from the current generation's on-disk data
-    /// (hardlinked Tantivy segments, copied semantic/metadata files) before
+    /// (hardlinked Tantivy segments and semantic files; `index.meta` is
+    /// copied because it is written in place) before
     /// handing it to the caller, so an incremental build only has to touch
     /// what actually changed.
     CloneCurrent,
@@ -267,7 +268,7 @@ impl IndexPersistence {
         // not an error for this build -- `skipped_locked` is simply noted.
         gc_logged(
             &self.layout,
-            settings.indexing.previous_generation_max_age(),
+            settings.indexing.previous_generation_retention(),
             "pre-build",
         )?;
 
@@ -298,6 +299,9 @@ impl IndexPersistence {
         // (5) Claim ownership before touching the new generation directory
         // any further, so a concurrent builder racing the same id is
         // rejected rather than silently clobbered.
+        // `parent` is not pinned between its resolution above and this
+        // marker. That window is safe: publish refuses any build whose parent
+        // is no longer current.
         let guard = Building::start(&self.layout, &id, parent.clone())?;
 
         let seeded_from_parent = matches!(mode, BuildMode::CloneCurrent) && parent.is_some();
@@ -376,9 +380,10 @@ impl IndexPersistence {
     ///    the build's own generation directory (never the index root).
     /// 2. A [`Complete`] manifest is written for the build's generation,
     ///    recording every file the build actually produced.
-    /// 3. A short critical section under [`IndexLayout::publish_lock`] --
-    ///    deliberately never nested inside [`gc()`](crate::storage::generation::gc::gc)'s lock, so the two can
-    ///    never deadlock against each other -- re-reads `current` and
+    /// 3. A short critical section under [`IndexLayout::gc_lock`] and then
+    ///    [`IndexLayout::publish_lock`] -- a caller needing both takes
+    ///    `gc.lock` first, then `publish.lock`; never the reverse -- so no
+    ///    [`gc()`](crate::storage::generation::gc::gc) run overlaps the flip. It re-reads `current` and
     ///    compares it against the parent this build was seeded from. For an
     ///    incremental build (`parent.is_some()`), if `current` no longer
     ///    matches, this returns [`IndexError::GenerationSuperseded`] and
@@ -388,6 +393,7 @@ impl IndexPersistence {
     ///    race, since it never depended on any particular starting state.
     ///    Otherwise, the [`Building`] guard is finished (removing the
     ///    `BUILDING` marker) and `current` is flipped to the new generation.
+    ///    Both locks are released before step 4.
     /// 4. A trailing best-effort [`gc()`](crate::storage::generation::gc::gc) pass reclaims the generation this
     ///    build superseded. Its failure is logged only, never propagated --
     ///    the publish itself already succeeded once `current` was flipped.
@@ -431,29 +437,11 @@ impl IndexPersistence {
         };
         manifest.write(&self.layout)?;
 
-        // (3) Compare-and-swap `current` under the publish lock.
-        std::fs::create_dir_all(self.layout.root()).map_err(|e| IndexError::FileWrite {
-            path: self.layout.root().to_path_buf(),
-            source: e,
-        })?;
-        let lock_path = self.layout.publish_lock();
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| IndexError::FileWrite {
-                path: lock_path.clone(),
-                source: e,
-            })?;
-        // Blocking: publish's critical section is short (a read, and either
-        // a rename or nothing), so waiting out a concurrent publisher is
-        // preferable to the skip-on-contention behavior `gc` uses for its
-        // much coarser, best-effort pass.
-        lock_file.lock().map_err(|e| IndexError::FileWrite {
-            path: lock_path.clone(),
-            source: e,
-        })?;
+        // (3) Compare-and-swap `current` under the GC and publish locks.
+        // Blocking: publish waits out a running GC, or a concurrent
+        // publisher or rollback, rather than skipping as `gc` does for its
+        // best-effort pass.
+        let lock = self.layout.lock_current()?;
 
         let observed = self.layout.read_current()?;
         let cas_result = if parent.is_some() && observed != parent {
@@ -473,7 +461,9 @@ impl IndexPersistence {
             Ok(())
         };
 
-        let _ = lock_file.unlock();
+        // Released before the trailing GC, which would otherwise find
+        // `gc.lock` held and skip.
+        drop(lock);
 
         cas_result?;
 
@@ -483,7 +473,7 @@ impl IndexPersistence {
         // duplicates that logic.
         let _ = gc_logged(
             &self.layout,
-            facade.settings().indexing.previous_generation_max_age(),
+            facade.settings().indexing.previous_generation_retention(),
             "post-publish",
         );
 
@@ -602,18 +592,9 @@ impl IndexPersistence {
             source: e,
         })?;
         let lock_path = self.layout.publish_lock();
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| IndexError::FileWrite {
-                path: lock_path.clone(),
-                source: e,
-            })?;
-        lock_file.lock().map_err(|e| IndexError::FileWrite {
-            path: lock_path.clone(),
-            source: e,
+        let lock_file = lock_exclusive(&lock_path).map_err(|source| IndexError::FileWrite {
+            path: lock_path,
+            source,
         })?;
 
         let observed = self.layout.read_current()?;
@@ -846,6 +827,96 @@ mod tests {
             std::fs::metadata(&build_meta).unwrap().ino(),
             "cloned tantivy files must share inodes with the parent generation"
         );
+    }
+
+    /// A current generation holding one indexed source file, plus an
+    /// embedding for that file's symbol and one for an unrelated id.
+    #[cfg(unix)]
+    fn publishable_semantic_parent(
+        temp_dir: &TempDir,
+        persistence: &IndexPersistence,
+        settings: Arc<Settings>,
+    ) -> (IndexFacade, PathBuf) {
+        let source_dir = temp_dir.path().join("src");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::write(source_dir.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+
+        let mut facade = IndexFacade::new(settings).unwrap();
+        facade.index_directory(&source_dir, false).unwrap();
+        let alpha = facade.find_symbols_by_name("alpha", None)[0].id;
+
+        let mut semantic = crate::semantic::SimpleSemanticSearch::new_empty(8, "test-model");
+        semantic.store_embeddings(
+            [alpha, crate::SymbolId::new(9999).unwrap()]
+                .map(|id| (id, vec![1.0; 8], "rust".to_string()))
+                .to_vec(),
+        );
+        semantic.save(&facade.semantic_dir()).unwrap();
+        persistence.save_metadata(&facade).unwrap();
+
+        (facade, source_dir)
+    }
+
+    #[cfg(unix)]
+    fn vector_inode(semantic_dir: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(semantic_dir.join("segment_0.vec"))
+            .unwrap()
+            .ino()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_publish_of_an_unchanged_build_shares_the_parent_vector_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = remote_settings_for(&temp_dir);
+        let (parent, source_dir) =
+            publishable_semantic_parent(&temp_dir, &persistence, settings.clone());
+
+        let mut build = persistence
+            .open_build(settings, BuildMode::CloneCurrent)
+            .unwrap();
+        let stats = build.index_directory(&source_dir, false).unwrap();
+        assert_eq!((stats.files_indexed, stats.files_removed), (0, 0));
+        let published_dir = build.semantic_dir();
+        persistence.publish(build).unwrap();
+
+        assert_eq!(
+            vector_inode(&published_dir),
+            vector_inode(&parent.semantic_dir()),
+            "an unchanged build must not rewrite the embeddings"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_publish_after_an_embedding_change_leaves_the_parent_loadable() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = remote_settings_for(&temp_dir);
+        let (parent, source_dir) =
+            publishable_semantic_parent(&temp_dir, &persistence, settings.clone());
+
+        let mut build = persistence
+            .open_build(settings, BuildMode::CloneCurrent)
+            .unwrap();
+        std::fs::remove_file(source_dir.join("lib.rs")).unwrap();
+        build.index_directory(&source_dir, false).unwrap();
+        let published_dir = build.semantic_dir();
+        persistence.publish(build).unwrap();
+
+        assert_ne!(
+            vector_inode(&published_dir),
+            vector_inode(&parent.semantic_dir())
+        );
+        let load = |dir: &Path| {
+            crate::semantic::SimpleSemanticSearch::load_remote(dir)
+                .unwrap()
+                .embedding_count()
+        };
+        assert_eq!(load(&published_dir), 1);
+        assert_eq!(load(&parent.semantic_dir()), 2);
     }
 
     #[test]
@@ -1235,6 +1306,30 @@ mod tests {
     }
 
     #[test]
+    fn test_repeated_publishes_keep_a_bounded_number_of_generations() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = settings_for(&temp_dir);
+
+        let mut last = None;
+        for _ in 0..8 {
+            let build = persistence
+                .open_build(Arc::clone(&settings), BuildMode::CloneCurrent)
+                .expect("open build");
+            last = Some(persistence.publish(build).expect("publish"));
+        }
+
+        let generations =
+            crate::storage::generation::layout::list_generations(&persistence.layout).unwrap();
+        assert!(
+            generations.len() <= 4,
+            "current plus at most 3 previous, got {}",
+            generations.len()
+        );
+        assert_eq!(persistence.layout.read_current().unwrap(), last);
+    }
+
+    #[test]
     fn publish_into_facade_returns_the_warm_facade_that_was_published() {
         let temp_dir = TempDir::new().unwrap();
         let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
@@ -1291,6 +1386,115 @@ mod tests {
             persistence.layout.read_current().expect("read current"),
             Some(current),
             "discard must not move the current pointer"
+        );
+    }
+
+    #[test]
+    fn test_publish_waits_for_a_running_gc_before_flipping_current() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let settings = settings_for(&temp_dir);
+
+        let base = persistence
+            .open_build(Arc::clone(&settings), BuildMode::Fresh)
+            .expect("open fresh base build");
+        let base_id = persistence.publish(base).expect("publish base");
+
+        let build = persistence
+            .open_build(settings, BuildMode::Fresh)
+            .expect("open second fresh build");
+        let id = build.generation_id().clone();
+
+        let open_lock = |path: PathBuf| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .expect("open lock file")
+        };
+        let gc_lock = open_lock(persistence.layout.gc_lock());
+        gc_lock.lock().expect("hold gc.lock as a running GC would");
+
+        let (complete_seen, building_kept, current_seen, publish_lock_free, published) =
+            std::thread::scope(|scope| {
+                let publisher = scope.spawn(|| persistence.publish(build));
+
+                let complete = persistence.layout.complete_marker(&id);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !complete.is_file() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let complete_seen = complete.is_file();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+
+                let building_kept = persistence.layout.building_marker(&id).is_file();
+                let current_seen = persistence.layout.read_current();
+                let publish_lock = open_lock(persistence.layout.publish_lock());
+                let publish_lock_free = publish_lock.try_lock().is_ok();
+                drop(publish_lock);
+
+                // Release before joining and before any assertion: a failed
+                // assertion while the lock is held would hang the join.
+                drop(gc_lock);
+                let published = publisher.join().expect("publisher thread");
+                (
+                    complete_seen,
+                    building_kept,
+                    current_seen,
+                    publish_lock_free,
+                    published,
+                )
+            });
+
+        assert!(complete_seen, "publish must write COMPLETE before locking");
+        assert!(building_kept, "BUILDING must survive while GC is running");
+        assert_eq!(
+            current_seen.expect("read current"),
+            Some(base_id),
+            "current must not move while GC is running"
+        );
+        assert!(
+            publish_lock_free,
+            "publish.lock must not be held while waiting for gc.lock"
+        );
+        assert_eq!(published.expect("publish after GC finishes"), id);
+        assert_eq!(
+            persistence.layout.read_current().expect("read current"),
+            Some(id.clone())
+        );
+        assert!(persistence.layout.gen_dir(&id).is_dir());
+    }
+
+    #[test]
+    fn test_post_publish_gc_runs_after_the_locks_are_released() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = IndexPersistence::new(temp_dir.path().to_path_buf());
+        let mut settings = Settings {
+            index_path: temp_dir.path().to_path_buf(),
+            ..Settings::default()
+        };
+        settings.indexing.previous_generation_max_count = 0;
+        let settings = Arc::new(settings);
+
+        let base = persistence
+            .open_build(Arc::clone(&settings), BuildMode::Fresh)
+            .expect("open fresh base build");
+        let base_id = persistence.publish(base).expect("publish base");
+
+        let build = persistence
+            .open_build(settings, BuildMode::Fresh)
+            .expect("open second fresh build");
+        let id = persistence.publish(build).expect("publish second");
+
+        assert!(
+            !persistence.layout.gen_dir(&base_id).exists(),
+            "the post-publish GC must reclaim the superseded generation"
+        );
+        assert!(persistence.layout.gen_dir(&id).is_dir());
+        assert_eq!(
+            persistence.layout.read_current().expect("read current"),
+            Some(id)
         );
     }
 }

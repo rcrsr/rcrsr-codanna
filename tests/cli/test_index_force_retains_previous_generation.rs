@@ -2,8 +2,9 @@
 //! alongside the pre-force generation, rather than clearing the existing
 //! generation in place. The pre-force generation must survive as
 //! `Previous`, not be deleted -- it is only reclaimed later by `--gc`, once
-//! its age exceeds the configured `previous_generation_max_age` cutoff,
-//! giving `--rollback` something to restore in the meantime.
+//! its age exceeds `previous_generation_max_age_hours` or it falls outside
+//! the newest `previous_generation_max_count` previous generations, giving
+//! `--rollback` something to restore in the meantime.
 
 use std::path::Path;
 

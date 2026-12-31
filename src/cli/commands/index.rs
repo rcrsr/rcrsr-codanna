@@ -395,14 +395,17 @@ fn index_directories(
 }
 
 /// One row of `codanna index --status` output: a generation's identity,
-/// classified state, on-disk size, age, and (only for `Damaged`
-/// generations) the recorded validation-failure reason.
+/// classified state, on-disk size, age, seconds since it was last written,
+/// bytes no other generation shares, and (only for `Damaged` generations)
+/// the recorded validation-failure reason.
 #[derive(Debug, Serialize)]
 struct GenerationStatus {
     id: String,
     state: &'static str,
     age_seconds: u64,
     size_bytes: u64,
+    touched_seconds: Option<u64>,
+    unshared_bytes: Option<u64>,
     error: Option<String>,
 }
 
@@ -421,11 +424,21 @@ impl GenerationStatus {
         let error = matches!(state, GenerationState::Damaged)
             .then(|| std::fs::read_to_string(layout.damaged_marker(&id)).ok())
             .flatten();
+        // A future timestamp (clock skew) counts as just touched.
+        let touched_seconds = generation::generation_touched_at(layout, &id)
+            .map(|touched| touched.elapsed().map_or(0, |elapsed| elapsed.as_secs()));
+        let unshared_bytes =
+            generation::generation_unshared_size(layout, &id).unwrap_or_else(|e| {
+                tracing::warn!("unshared size unavailable for generation {id}: {e}");
+                None
+            });
         Self {
             id: id.to_string(),
             state: state_label(state),
             age_seconds: age.as_secs(),
             size_bytes,
+            touched_seconds,
+            unshared_bytes,
             error,
         }
     }
@@ -496,16 +509,18 @@ pub fn run_status(config: &Settings, json: bool) {
 /// (ERROR) last so a long recorded reason never misaligns the others.
 fn render_status(rows: &[GenerationStatus]) -> String {
     let mut out = format!(
-        "{:<20} {:<13} {:<9} {:<10} ERROR\n",
-        "ID", "STATE", "AGE", "SIZE"
+        "{:<20} {:<13} {:<9} {:<9} {:<10} {:<10} ERROR\n",
+        "ID", "STATE", "AGE", "TOUCHED", "SIZE", "UNSHARED"
     );
     for row in rows {
         out.push_str(&format!(
-            "{:<20} {:<13} {:<9} {:<10} {}\n",
+            "{:<20} {:<13} {:<9} {:<9} {:<10} {:<10} {}\n",
             row.id,
             row.state,
             format_age(row.age_seconds),
+            row.touched_seconds.map_or_else(|| "-".into(), format_age),
             format_size(row.size_bytes),
+            row.unshared_bytes.map_or_else(|| "-".into(), format_size),
             row.error.as_deref().unwrap_or("-")
         ));
     }
@@ -561,7 +576,7 @@ fn format_size(bytes: u64) -> String {
 pub fn run_gc(config: &Settings) {
     let layout = IndexLayout::new(config.index_path.clone());
 
-    match generation::gc(&layout, config.indexing.previous_generation_max_age()) {
+    match generation::gc(&layout, config.indexing.previous_generation_retention()) {
         Ok(summary) => {
             println!(
                 "gc: removed={} retried_later={} skipped_locked={}",
@@ -722,37 +737,25 @@ pub fn run_rollback(config: &Settings, id: Option<String>) {
     };
 
     // Also hold `gc.lock` for this whole selection/validate/publish window:
-    // `gc()` only ever deletes a `Previous` generation once its age exceeds
-    // the configured cutoff (`GenerationState::Previous => *age >
-    // previous_max_age` in `storage::generation::gc::run`), and it already
+    // `gc()` deletes a `Previous` generation once it exceeds the configured
+    // age cutoff or falls beyond the configured count cap (see
+    // `storage::generation::RetentionPolicy`), and it already
     // no-ops (`skipped_locked`) rather than blocking when the lock is held
     // elsewhere -- so blocking-acquiring it here, before `target` is even
     // validated, closes the window where a concurrent `codanna index --gc`
     // could delete the exact generation rollback just selected before
     // `write_current` below finishes pointing `current` at it.
     let gc_lock_path = layout.gc_lock();
-    let gc_lock_file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&gc_lock_path)
-    {
+    let gc_lock_file = match generation::lock_exclusive(&gc_lock_path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!(
-                "Error: failed to open gc lock {}: {e}",
+                "Error: failed to acquire gc lock {}: {e}",
                 gc_lock_path.display()
             );
             std::process::exit(1);
         }
     };
-    if let Err(e) = gc_lock_file.lock() {
-        eprintln!(
-            "Error: failed to acquire gc lock {}: {e}",
-            gc_lock_path.display()
-        );
-        std::process::exit(1);
-    }
 
     if let Err(e) = generation::validate_generation(&layout, &target) {
         eprintln!("Error: refusing to roll back to a damaged generation: {e}");
@@ -764,28 +767,16 @@ pub fn run_rollback(config: &Settings, id: Option<String>) {
     // compare-and-swap is only atomic with respect to other holders of this
     // lock, not an unlocked reader-then-writer racing a concurrent publish.
     let lock_path = layout.publish_lock();
-    let lock_file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-    {
+    let lock_file = match generation::lock_exclusive(&lock_path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!(
-                "Error: failed to open publish lock {}: {e}",
+                "Error: failed to acquire publish lock {}: {e}",
                 lock_path.display()
             );
             std::process::exit(1);
         }
     };
-    if let Err(e) = lock_file.lock() {
-        eprintln!(
-            "Error: failed to acquire publish lock {}: {e}",
-            lock_path.display()
-        );
-        std::process::exit(1);
-    }
 
     let old_current = match layout.read_current() {
         Ok(current) => current,
@@ -819,6 +810,8 @@ mod tests {
         state: &'static str,
         age: u64,
         size: u64,
+        touched: Option<u64>,
+        unshared: Option<u64>,
         error: Option<&str>,
     ) -> GenerationStatus {
         GenerationStatus {
@@ -826,6 +819,8 @@ mod tests {
             state,
             age_seconds: age,
             size_bytes: size,
+            touched_seconds: touched,
+            unshared_bytes: unshared,
             error: error.map(str::to_string),
         }
     }
@@ -852,12 +847,22 @@ mod tests {
     #[test]
     fn render_status_prints_header_and_aligned_rows() {
         let rows = [
-            row("001a0a07ff10d446d20", "previous", 84_000, 21_505_546, None),
+            row(
+                "001a0a07ff10d446d20",
+                "previous",
+                84_000,
+                21_505_546,
+                Some(303),
+                Some(1_536),
+                None,
+            ),
             row(
                 "001a0a0806652634ed6",
                 "damaged",
                 60,
                 1_024,
+                None,
+                None,
                 Some("torn current"),
             ),
         ];
@@ -866,15 +871,69 @@ mod tests {
         assert_eq!(lines.len(), 3, "header plus one line per row: {text}");
         assert_eq!(
             lines[0],
-            "ID                   STATE         AGE       SIZE       ERROR"
+            "ID                   STATE         AGE       TOUCHED   SIZE       UNSHARED   ERROR"
         );
         assert_eq!(
             lines[1],
-            "001a0a07ff10d446d20  previous      23h 20m   20.5 MiB   -"
+            "001a0a07ff10d446d20  previous      23h 20m   5m 3s     20.5 MiB   1.5 KiB    -"
         );
         assert_eq!(
             lines[2],
-            "001a0a0806652634ed6  damaged       1m        1.0 KiB    torn current"
+            "001a0a0806652634ed6  damaged       1m        -         1.0 KiB    -          torn current"
+        );
+    }
+
+    #[test]
+    fn test_status_row_counts_a_future_touched_time_as_zero() {
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let layout = IndexLayout::new(temp.path().to_path_buf());
+        let id = GenerationId::generate();
+        let gen_dir = layout.gen_dir(&id);
+        std::fs::create_dir_all(&gen_dir).expect("create generation dir");
+        let mut metadata = crate::storage::IndexMetadata::new();
+        metadata.last_modified = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the Unix epoch")
+            .as_secs()
+            + 3_600;
+        metadata.save(&gen_dir).expect("write index.meta");
+        assert!(!layout.tantivy_dir(&id).join("meta.json").exists());
+
+        let row = GenerationStatus::from_generation(
+            &layout,
+            id,
+            GenerationState::Current,
+            0,
+            std::time::Duration::ZERO,
+        );
+
+        assert_eq!(row.touched_seconds, Some(0));
+    }
+
+    #[test]
+    fn test_status_row_survives_a_failed_unshared_size_walk() {
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let layout = IndexLayout::new(temp.path().to_path_buf());
+        let id = GenerationId::generate();
+        let id_text = id.to_string();
+
+        let row = GenerationStatus::from_generation(
+            &layout,
+            id,
+            GenerationState::Previous,
+            1_024,
+            std::time::Duration::from_secs(84_000),
+        );
+
+        assert_eq!(row.unshared_bytes, None);
+        let text = render_status(&[row]);
+        assert_eq!(
+            text.lines().nth(1),
+            Some(
+                format!("{id_text}  previous      23h 20m   -         1.0 KiB    -          -")
+                    .as_str()
+            ),
+            "{text}"
         );
     }
 }

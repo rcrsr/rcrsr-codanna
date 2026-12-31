@@ -1699,9 +1699,12 @@ mod tests {
              the process to die: {generations:?}"
         );
 
-        let gc_summary =
-            crate::storage::generation::gc(&layout, std::time::Duration::from_secs(3600))
-                .expect("gc must succeed after the injected failure");
+        let retention = crate::storage::generation::RetentionPolicy {
+            max_age: std::time::Duration::from_secs(3600),
+            max_previous: usize::MAX,
+        };
+        let gc_summary = crate::storage::generation::gc(&layout, retention)
+            .expect("gc must succeed after the injected failure");
         assert_eq!(
             gc_summary.removed.len(),
             1,

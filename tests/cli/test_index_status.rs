@@ -214,3 +214,46 @@ fn status_on_a_legacy_flat_layout_is_read_only_and_says_so() {
     assert_eq!(rows.len(), 1, "one migrated generation\nstdout:{stdout}");
     assert_eq!(rows[0]["state"], "current");
 }
+
+/// `--status --json` reports when each generation was last written and how
+/// many bytes only it holds, without changing the index directory.
+#[test]
+fn test_status_json_reports_touched_and_unshared_without_writing() {
+    let temp = TempDir::new().expect("temp workspace");
+    let workspace = temp.path();
+    write_fixture(workspace);
+
+    let (exit, stdout, stderr) = run_cli(workspace, &["index", "src", "--no-progress"]);
+    assert_eq!(
+        exit, 0,
+        "normal index run must succeed\nstdout:{stdout}\nstderr:{stderr}"
+    );
+    let entries_before = crate::support::index_dir_entries(workspace);
+
+    let (exit, stdout, stderr) = run_cli(workspace, &["index", "--status", "--json"]);
+    assert_eq!(
+        exit, 0,
+        "--status --json must succeed\nstdout:{stdout}\nstderr:{stderr}"
+    );
+
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(stdout.trim()).expect("--status --json parses as an array");
+    let row = &rows[0];
+    assert!(
+        row["touched_seconds"].as_u64().is_some_and(|s| s < 600),
+        "a just-built generation must report a recent touched_seconds\nstdout:{stdout}"
+    );
+    if cfg!(unix) {
+        assert!(
+            row["unshared_bytes"].as_u64().is_some_and(|b| b > 0),
+            "a lone generation must report its unshared bytes\nstdout:{stdout}"
+        );
+    } else {
+        assert_eq!(row.get("unshared_bytes"), Some(&serde_json::Value::Null));
+    }
+    assert_eq!(
+        entries_before,
+        crate::support::index_dir_entries(workspace),
+        "--status must not change the index directory tree"
+    );
+}

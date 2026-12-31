@@ -257,7 +257,7 @@ pub async fn serve_http(config: crate::Settings, watch: bool, bind: String) -> a
     // per process start, before the watcher (if any) starts below.
     let _ = crate::storage::generation::gc_logged(
         facade.index_layout(),
-        facade.settings().indexing.previous_generation_max_age(),
+        facade.settings().indexing.previous_generation_retention(),
         "startup",
     );
 

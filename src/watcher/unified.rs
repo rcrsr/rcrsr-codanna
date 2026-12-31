@@ -63,6 +63,10 @@ pub struct UnifiedWatcher {
     stale: bool,
     /// When the staleness window started (or was last extended by a new signal).
     stale_since: Option<Instant>,
+    /// When [`Self::mark_stale`] last ran for the current stale episode.
+    /// Unlike `stale_since`, ordinary events never advance it, so it says
+    /// whether a completed catch-up walk may have missed changes.
+    last_overflow_at: Option<Instant>,
     /// Whether to actively refresh the index when an overflow/rescan is detected.
     refresh_on_overflow: bool,
     /// Whether to arm a one-time catch-up reindex at watcher startup, to
@@ -509,8 +513,10 @@ impl UnifiedWatcher {
     /// While stale, every subsequent observed watcher signal (Ok or Err) bumps
     /// `stale_since` so the quiet window measures quiet-since-last-signal.
     fn mark_stale(&mut self) {
+        let now = Instant::now();
         self.stale = true;
-        self.stale_since = Some(Instant::now());
+        self.stale_since = Some(now);
+        self.last_overflow_at = Some(now);
     }
 
     /// While already stale, restart the quiet-window clock without touching the
@@ -624,7 +630,7 @@ impl UnifiedWatcher {
     /// Handle a successfully completed catch-up reindex.
     ///
     /// Logs the outcome and broadcasts `IndexReloaded` unconditionally, but
-    /// only clears `stale`/`stale_since` if no newer overflow/rescan signal
+    /// only clears the stale episode if no newer overflow/rescan signal
     /// arrived *after* `started_at` (i.e. after this task's walk began). A
     /// signal that arrived mid-walk may not be reflected in `outcome`, so
     /// staleness must stay armed for `maybe_start_catch_up` to re-fire once
@@ -648,9 +654,10 @@ impl UnifiedWatcher {
         self.catch_up_attempts = 0;
         self.reset_contention_streak();
 
-        if should_clear_stale_after_success(self.stale_since, started_at) {
+        if should_clear_stale_after_success(self.last_overflow_at, started_at) {
             self.stale = false;
             self.stale_since = None;
+            self.last_overflow_at = None;
         } else {
             crate::log_event!(
                 "watcher",
@@ -750,6 +757,7 @@ impl UnifiedWatcher {
             );
             self.stale = false;
             self.stale_since = None;
+            self.last_overflow_at = None;
             self.catch_up_attempts = 0;
         } else {
             tracing::error!(
@@ -821,11 +829,24 @@ impl UnifiedWatcher {
     /// Handle an incoming file event.
     async fn handle_event(&mut self, event: Event) {
         // notify 8.2.0 signals backend overflow/rescan (e.g. inotify IN_Q_OVERFLOW)
-        // via a backend-agnostic flag rather than a path-bearing event kind. A
-        // rescan/overflow event carries EMPTY paths, so the loop below would
-        // silently drop it without this check - the index may be stale because
-        // filesystem events were dropped by the OS or backend.
-        if event.need_rescan() && self.refresh_on_overflow {
+        // via a backend-agnostic flag rather than a path-bearing event kind.
+        // inotify's rescan carries no paths, so the loop below would silently
+        // drop it without this check. FSEvents' rescan names the directory
+        // whose events were dropped; under recursive roots that may be one
+        // outside the watch set (`target`, index storage), where nothing
+        // indexed was lost. The settings directory is admitted only so its
+        // tracked file is seen, so it does not count by itself; admitted
+        // directories below it do.
+        if event.need_rescan()
+            && self.refresh_on_overflow
+            && (event.paths.is_empty()
+                || !self.recursive_roots
+                || event.paths.iter().any(|path| {
+                    let settings_dir = std::ffi::OsStr::new(crate::init::local_dir_name());
+                    self.admitted_under(path)
+                        .any(|dir| dir.file_name() != Some(settings_dir))
+                }))
+        {
             crate::log_event!(
                 "watcher",
                 "overflow/rescan",
@@ -984,7 +1005,7 @@ impl UnifiedWatcher {
         // below, off the lock and on blocking-pool threads, so a large or
         // bursty newly-materialized subtree cannot stall the tokio worker
         // driving the watch loop.
-        let (scopes_by_root, settings) = {
+        let (scopes_by_root, settings, index_root) = {
             let facade = self.facade.read().await;
             let settings = Arc::clone(facade.settings());
             let mut scopes_by_root: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
@@ -994,8 +1015,10 @@ impl UnifiedWatcher {
                     scopes_by_root.entry(root).or_default().push(scope);
                 }
             }
-            (scopes_by_root, settings)
+            let index_root = facade.index_layout().root().to_path_buf();
+            (scopes_by_root, settings, index_root)
         };
+        let index_root = index_root.canonicalize().unwrap_or(index_root);
 
         // Spawn every root's walk before awaiting any of them, so the total
         // stall on this select-loop tick is bounded by the slowest single
@@ -1061,10 +1084,27 @@ impl UnifiedWatcher {
                 }
             };
 
+            // Index storage is never watched content, ignore rules or not. An
+            // index root that is the walked root or an ancestor of it would
+            // drop the whole tree, so only then is it kept. One outside the
+            // walked root is still reachable through a followed link, which
+            // only the canonical path reveals.
+            let excluded = (!root.starts_with(&index_root)).then_some(&index_root);
+            let follow_links = settings.indexing.follow_links;
+
             // A pruned directory keeps its registry entry, so a recreated one
             // is offered again on admission, not on registry novelty.
             let new_dirs: Vec<_> = dirs
                 .into_iter()
+                .filter(|dir| {
+                    !excluded.is_some_and(|index| {
+                        dir.starts_with(index)
+                            || (follow_links
+                                && dir
+                                    .canonicalize()
+                                    .is_ok_and(|canonical| canonical.starts_with(index)))
+                    })
+                })
                 .filter(|dir| {
                     self.registry.add_watch_dir(dir.clone())
                         || (self.recursive_roots && !self.admitted_dirs.contains(dir))
@@ -2011,13 +2051,16 @@ fn should_log_contention_warning(
 /// Pure decision predicate for whether a successfully completed catch-up
 /// reindex may clear staleness tracking.
 ///
-/// Returns `false` (staleness must remain armed) when `stale_since` is
+/// Returns `false` (staleness must remain armed) when `last_overflow_at` is
 /// strictly newer than `started_at`, meaning an overflow/rescan signal
 /// arrived *after* the completed walk began and so may not be reflected in
 /// its results.
-fn should_clear_stale_after_success(stale_since: Option<Instant>, started_at: Instant) -> bool {
-    match stale_since {
-        Some(since) => since <= started_at,
+fn should_clear_stale_after_success(
+    last_overflow_at: Option<Instant>,
+    started_at: Instant,
+) -> bool {
+    match last_overflow_at {
+        Some(at) => at <= started_at,
         None => true,
     }
 }
@@ -2178,6 +2221,7 @@ impl UnifiedWatcherBuilder {
             workspace_root,
             stale: false,
             stale_since: None,
+            last_overflow_at: None,
             refresh_on_overflow: self.refresh_on_overflow,
             startup_catch_up: self.startup_catch_up,
             debounce_window: Duration::from_millis(self.debounce_ms),
@@ -2915,6 +2959,144 @@ mod tests {
         assert!(watcher.stale_since.is_none());
     }
 
+    // -- catch-up re-arming under recursive watch roots -------------------
+
+    /// A watcher with the recursive topology forced on, so these cases run on
+    /// every platform. Only the root and `src` are admitted: `.codanna` and
+    /// `target` sit under the root but are not part of the watch set.
+    fn recursive_watcher(tempdir: &tempfile::TempDir) -> (UnifiedWatcher, PathBuf) {
+        let root = tempdir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".codanna/index/gen")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+
+        let mut watcher = test_watcher(tempdir);
+        watcher.refresh_on_overflow = true;
+        watcher.recursive_roots = true;
+        watcher.admitted_dirs.insert(root.clone());
+        watcher.admitted_dirs.insert(root.join("src"));
+        (watcher, root)
+    }
+
+    fn modify_event(path: PathBuf) -> Event {
+        Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path)
+    }
+
+    /// Arm a stale episode, deliver `event` while a catch-up walk is in
+    /// flight, then complete that walk.
+    async fn finish_catch_up_after(watcher: &mut UnifiedWatcher, event: Event) {
+        watcher.mark_stale();
+        let started_at = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        watcher.handle_event(event).await;
+        watcher.handle_catch_up_success(dummy_outcome(), started_at);
+    }
+
+    #[tokio::test]
+    async fn catch_up_clears_stale_after_its_own_index_writes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+
+        let own_write = modify_event(root.join(".codanna/index/gen/x"));
+        finish_catch_up_after(&mut watcher, own_write).await;
+
+        assert!(!watcher.stale, "a catch-up must not re-arm itself");
+    }
+
+    #[tokio::test]
+    async fn catch_up_clears_stale_after_an_ordinary_source_edit() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+
+        let edit = modify_event(root.join("src/a.rs"));
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+        finish_catch_up_after(&mut watcher, edit).await;
+
+        assert!(!watcher.stale, "an ordinary edit is not an overflow");
+    }
+
+    #[tokio::test]
+    async fn catch_up_stays_stale_after_a_rescan_during_the_walk() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, _root) = recursive_watcher(&tempdir);
+
+        finish_catch_up_after(&mut watcher, rescan_event()).await;
+
+        assert!(watcher.stale, "a real overflow mid-walk needs another run");
+    }
+
+    #[tokio::test]
+    async fn rescan_outside_the_watch_set_does_not_mark_stale() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+
+        for relative in [".codanna", ".codanna/index/gen", "target"] {
+            watcher
+                .handle_event(rescan_event().add_path(root.join(relative)))
+                .await;
+
+            assert!(!watcher.stale, "rescan of {relative} must be ignored");
+        }
+    }
+
+    #[tokio::test]
+    async fn rescan_covering_admitted_directories_marks_stale() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+        let ancestor = root.parent().unwrap().to_path_buf();
+
+        for path in [root.clone(), ancestor, root.join("src")] {
+            watcher.stale = false;
+
+            watcher
+                .handle_event(rescan_event().add_path(path.clone()))
+                .await;
+
+            assert!(watcher.stale, "rescan of {} must count", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_path_bearing_rescan_marks_stale_without_recursive_roots() {
+        let tempdir = tempfile::TempDir::new().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+        watcher.recursive_roots = false;
+
+        watcher
+            .handle_event(rescan_event().add_path(root.join("target")))
+            .await;
+
+        assert!(
+            watcher.stale,
+            "per-directory watching only reports watched paths, so any rescan counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rescan_of_the_settings_directory_does_not_mark_stale() {
+        let tempdir = tempfile::TempDir::new().unwrap();
+        let (mut watcher, root) = recursive_watcher(&tempdir);
+        let settings_dir = root.join(crate::init::local_dir_name());
+        std::fs::create_dir_all(settings_dir.join("below")).unwrap();
+        watcher.admitted_dirs.insert(settings_dir.clone());
+
+        watcher
+            .handle_event(rescan_event().add_path(settings_dir.clone()))
+            .await;
+
+        assert!(
+            !watcher.stale,
+            "the settings directory alone holds no indexed content"
+        );
+
+        watcher.admitted_dirs.insert(settings_dir.join("below"));
+        watcher
+            .handle_event(rescan_event().add_path(settings_dir))
+            .await;
+
+        assert!(watcher.stale, "an admitted directory below it still counts");
+    }
+
     /// `arm_startup_catch_up` takes `&mut self`, so unlike `watch()` (which
     /// consumes `self`) it is directly callable from the module's own tests
     /// -- the same direct-state shape already used by
@@ -3335,6 +3517,7 @@ mod tests {
         let newer_signal = started_at + Duration::from_millis(10);
         watcher.stale = true;
         watcher.stale_since = Some(newer_signal);
+        watcher.last_overflow_at = Some(newer_signal);
 
         watcher.handle_catch_up_success(dummy_outcome(), started_at);
 
@@ -3347,6 +3530,26 @@ mod tests {
             Some(newer_signal),
             "the newer stale_since must be preserved so the quiet window re-measures from it"
         );
+    }
+
+    #[tokio::test]
+    async fn handle_catch_up_success_clears_stale_when_only_stale_since_is_newer() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut watcher = test_watcher(&tempdir);
+
+        let started_at = Instant::now();
+        watcher.stale = true;
+        watcher.stale_since = Some(started_at + Duration::from_millis(10));
+        watcher.last_overflow_at = Some(started_at);
+
+        watcher.handle_catch_up_success(dummy_outcome(), started_at);
+
+        assert!(
+            !watcher.stale,
+            "an ordinary signal during the walk must not keep the index stale"
+        );
+        assert!(watcher.stale_since.is_none());
+        assert!(watcher.last_overflow_at.is_none());
     }
 
     #[tokio::test]
@@ -4983,6 +5186,80 @@ mod tests_v013 {
         assert_eq!(log.lock().unwrap().registered, HashSet::from([root]));
     }
 
+    // The index root sits below the indexed root and no ignore rule names
+    // it, so only the watcher keeps its own writes out of the watch set.
+    #[tokio::test]
+    async fn test_created_dir_walk_never_admits_the_index_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut watcher = watcher_over(&root, &root).await;
+        let _log = record_recursive(&mut watcher);
+        watcher.register_handler_roots().await;
+        let index = root.join("index");
+        let new = root.join("new");
+        std::fs::create_dir_all(index.join("gen/1/tantivy")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+
+        watcher.dir_debouncer = Debouncer::new(0);
+        watcher.dir_debouncer.record(index.clone());
+        watcher.dir_debouncer.record(new.clone());
+        watcher.process_pending_created_dirs().await;
+
+        assert!(watcher.admitted_dirs.contains(&new));
+        let admitted: Vec<_> = watcher.admitted_under(&index).collect();
+        assert!(admitted.is_empty(), "index storage admitted: {admitted:?}");
+
+        watcher.refresh_on_overflow = true;
+        let rescan = Event::new(EventKind::Other)
+            .set_flag(notify::event::Flag::Rescan)
+            .add_path(index.join("gen"));
+        watcher.handle_event(rescan).await;
+
+        assert!(!watcher.stale, "a rescan of index storage loses nothing");
+    }
+
+    // With links followed, the walk yields the index under the link's own
+    // path, which no lexical comparison with the index root catches. The
+    // index is excluded whether it sits inside the walked root or beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_created_dir_walk_never_admits_a_symlink_to_the_index() {
+        for (case, root_below_workspace) in [("index inside", ""), ("index beside", "root")] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let root = workspace.join(root_below_workspace);
+            let index = workspace.join("index");
+            std::fs::create_dir_all(&root).unwrap();
+            let mut settings = Settings {
+                index_path: index.clone(),
+                workspace_root: Some(workspace.clone()),
+                ..Default::default()
+            };
+            settings.indexing.follow_links = true;
+            let mut watcher = watcher_with(settings, &workspace, &root).await;
+            let _log = record_recursive(&mut watcher);
+            watcher.register_handler_roots().await;
+            std::fs::create_dir_all(index.join("gen/1/tantivy")).unwrap();
+            let new = root.join("new");
+            let sub = new.join("sub");
+            let alias = new.join("alias");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&index, &alias).unwrap();
+
+            settle_created_dir(&mut watcher, &new).await;
+
+            assert!(
+                watcher.admitted_dirs.contains(&sub),
+                "{case}: sub not admitted"
+            );
+            let admitted: Vec<_> = watcher.admitted_under(&alias).collect();
+            assert!(
+                admitted.is_empty(),
+                "{case}: index storage admitted through the link: {admitted:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn recursive_roots_prune_a_vanished_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -5139,11 +5416,15 @@ mod tests_v013 {
     }
 
     async fn watcher_over(dir: &Path, root: &Path) -> UnifiedWatcher {
-        let mut settings = Settings {
+        let settings = Settings {
             index_path: dir.join("index"),
             workspace_root: None,
             ..Default::default()
         };
+        watcher_with(settings, dir, root).await
+    }
+
+    async fn watcher_with(mut settings: Settings, dir: &Path, root: &Path) -> UnifiedWatcher {
         settings
             .add_indexed_path(root.to_path_buf())
             .expect("register indexed path");

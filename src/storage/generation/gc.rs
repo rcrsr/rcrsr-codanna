@@ -3,7 +3,8 @@
 //! [`gc`] deletes generation directories that are no longer useful: dead
 //! builds ([`GenerationState::Orphan`]), superseded valid builds
 //! ([`GenerationState::Previous`], once older than a caller-supplied age
-//! cutoff), and damaged builds ([`GenerationState::Damaged`]) once the
+//! cutoff or beyond a caller-supplied count cap, see [`RetentionPolicy`]),
+//! and damaged builds ([`GenerationState::Damaged`]) once the
 //! current generation has demonstrably been served since the damage
 //! occurred. [`GenerationState::Current`] and [`GenerationState::Building`]
 //! are never deleted; [`GenerationState::Incompatible`] is left alone in
@@ -42,23 +43,34 @@ pub struct GcSummary {
     pub skipped_locked: bool,
 }
 
+/// Which [`GenerationState::Previous`] generations a [`gc`] run keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// A previous generation older than this is deleted.
+    pub max_age: Duration,
+    /// At most this many of the newest previous generations are kept;
+    /// `0` keeps none.
+    pub max_previous: usize,
+}
+
 /// Reclaim disk space used by stale generations under `layout`.
 ///
 /// Acquires an exclusive, non-blocking advisory lock on `root/gc.lock` for
 /// the duration of the run so concurrent `gc` invocations (from separate
-/// processes) never race each other's deletes. When the lock is already
-/// held elsewhere, this returns immediately with
+/// processes) never race each other's deletes. The lock also keeps publish
+/// and rollback from moving `current` after GC has read it. When the lock is
+/// already held elsewhere, this returns immediately with
 /// `GcSummary { skipped_locked: true, .. }` -- that is not an error, just a
 /// no-op this time.
 ///
-/// `previous_max_age` controls which [`GenerationState::Previous`]
-/// generations survive: each one is judged independently by its own age
-/// (derived from the Unix-millis timestamp embedded in its
-/// [`GenerationId`]), and is deleted once that age exceeds
-/// `previous_max_age`. There is no count-based cap and no sorting --
-/// `Duration::ZERO` deletes every `Previous` generation regardless of age,
-/// while a large cutoff keeps all of them.
-pub fn gc(layout: &IndexLayout, previous_max_age: Duration) -> IndexResult<GcSummary> {
+/// `retention` controls which [`GenerationState::Previous`] generations
+/// survive. They are ranked newest first by [`GenerationId`], and one is
+/// deleted once its age (derived from the Unix-millis timestamp embedded in
+/// that id) exceeds `retention.max_age` or its zero-based rank reaches
+/// `retention.max_previous`. A generation being cloned from by a live build
+/// is never deleted, though it still occupies its rank. A zero `max_age` or
+/// `max_previous` deletes every other `Previous` generation.
+pub fn gc(layout: &IndexLayout, retention: RetentionPolicy) -> IndexResult<GcSummary> {
     fs::create_dir_all(layout.root()).map_err(|e| IndexError::FileWrite {
         path: layout.root().to_path_buf(),
         source: e,
@@ -92,7 +104,7 @@ pub fn gc(layout: &IndexLayout, previous_max_age: Duration) -> IndexResult<GcSum
         }
     }
 
-    let result = run(layout, previous_max_age);
+    let result = run(layout, retention);
 
     // The lock is released when `lock_file` drops at the end of this
     // function; an explicit unlock here just makes that visible to the
@@ -115,10 +127,10 @@ pub fn gc(layout: &IndexLayout, previous_max_age: Duration) -> IndexResult<GcSum
 /// as a hard error to either caller.
 pub fn gc_logged(
     layout: &IndexLayout,
-    previous_max_age: Duration,
+    retention: RetentionPolicy,
     context: &str,
 ) -> IndexResult<GcSummary> {
-    let result = gc(layout, previous_max_age);
+    let result = gc(layout, retention);
     match &result {
         Ok(summary) if !summary.removed.is_empty() => tracing::info!(
             "[gc:{context}] removed={} retried_later={} skipped_locked={}",
@@ -133,7 +145,7 @@ pub fn gc_logged(
 }
 
 /// The actual collection pass, run while the GC lock is held.
-fn run(layout: &IndexLayout, previous_max_age: Duration) -> IndexResult<GcSummary> {
+fn run(layout: &IndexLayout, retention: RetentionPolicy) -> IndexResult<GcSummary> {
     let mut summary = GcSummary::default();
 
     let current_completed_at = current_completed_at_millis(layout);
@@ -152,10 +164,21 @@ fn run(layout: &IndexLayout, previous_max_age: Duration) -> IndexResult<GcSummar
         .filter_map(|(id, _, _)| Building::live_parent(&layout.building_marker(id)))
         .collect();
 
+    let mut newest_previous: Vec<&GenerationId> = generations
+        .iter()
+        .filter(|(_, state, _)| *state == GenerationState::Previous)
+        .map(|(id, _, _)| id)
+        .collect();
+    newest_previous.sort_unstable_by(|a, b| b.cmp(a));
+    let over_cap: HashSet<&GenerationId> = newest_previous
+        .into_iter()
+        .skip(retention.max_previous)
+        .collect();
+
     for (id, state, age) in &generations {
         let should_delete = match state {
             GenerationState::Orphan => true,
-            GenerationState::Previous => *age > previous_max_age,
+            GenerationState::Previous => *age > retention.max_age || over_cap.contains(id),
             GenerationState::Damaged => {
                 is_damaged_stale_enough_to_delete(layout, id, current_completed_at)
             }
@@ -268,6 +291,14 @@ mod tests {
         IndexLayout::new(dir.path().to_path_buf())
     }
 
+    /// An age-only policy: the count cap never removes anything.
+    fn uncapped(max_age: Duration) -> RetentionPolicy {
+        RetentionPolicy {
+            max_age,
+            max_previous: usize::MAX,
+        }
+    }
+
     /// Current Unix-millis wall-clock time, used to synthesize a
     /// [`GenerationId`] whose embedded timestamp is a known offset in the
     /// past, so a test can make a generation look aged without sleeping.
@@ -350,7 +381,7 @@ mod tests {
         layout.write_current(&current).expect("write current");
         let orphan = write_orphan(&layout);
 
-        let summary = gc(&layout, Duration::from_secs(3600)).expect("gc run");
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600))).expect("gc run");
 
         assert!(summary.removed.contains(&orphan));
         assert!(!layout.gen_dir(&orphan).exists());
@@ -368,7 +399,7 @@ mod tests {
         let building_id = GenerationId::generate();
         let guard = Building::start(&layout, &building_id, None).expect("start building");
 
-        let summary = gc(&layout, Duration::from_secs(3600)).expect("gc run");
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600))).expect("gc run");
 
         assert!(!summary.removed.contains(&building_id));
         assert!(layout.gen_dir(&building_id).is_dir());
@@ -398,7 +429,7 @@ mod tests {
         write_valid_generation(&layout, &current, 0);
         layout.write_current(&current).expect("write current");
 
-        let summary = gc(&layout, cutoff).expect("gc run");
+        let summary = gc(&layout, uncapped(cutoff)).expect("gc run");
 
         assert!(
             !summary.removed.contains(&fresh_previous),
@@ -429,12 +460,153 @@ mod tests {
         write_valid_generation(&layout, &current, 0);
         layout.write_current(&current).expect("write current");
 
-        let summary = gc(&layout, Duration::ZERO).expect("gc run");
+        let summary = gc(&layout, uncapped(Duration::ZERO)).expect("gc run");
 
         for id in &previous_ids {
             assert!(summary.removed.contains(id));
             assert!(!layout.gen_dir(id).exists());
         }
+    }
+
+    /// `count` valid previous generations, oldest first, each `spacing`
+    /// apart with the newest one `newest_age` old, plus a current one.
+    fn write_previous_and_current(
+        layout: &IndexLayout,
+        count: u64,
+        newest_age: Duration,
+        spacing: Duration,
+    ) -> (Vec<GenerationId>, GenerationId) {
+        let now = unix_millis_now();
+        let previous = (0..count)
+            .rev()
+            .map(|rank| {
+                let age = newest_age + spacing * u32::try_from(rank).expect("small rank");
+                let millis = now - age.as_millis() as u64;
+                let id =
+                    GenerationId::new(&format!("{millis:013x}000000")).expect("valid synthetic id");
+                write_valid_generation(layout, &id, 0);
+                id
+            })
+            .collect();
+        let current = GenerationId::generate();
+        write_valid_generation(layout, &current, 0);
+        layout.write_current(&current).expect("write current");
+        (previous, current)
+    }
+
+    fn surviving<'a>(layout: &IndexLayout, ids: &'a [GenerationId]) -> Vec<&'a GenerationId> {
+        ids.iter()
+            .filter(|id| layout.gen_dir(id).is_dir())
+            .collect()
+    }
+
+    #[test]
+    fn test_gc_count_cap_keeps_the_newest_previous_generations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let (previous, current) =
+            write_previous_and_current(&layout, 5, Duration::from_secs(1), Duration::from_secs(1));
+        let retention = RetentionPolicy {
+            max_age: Duration::from_secs(3600),
+            max_previous: 3,
+        };
+
+        let summary = gc(&layout, retention).expect("gc run");
+
+        assert_eq!(summary.removed.len(), 2, "removed: {:?}", summary.removed);
+        assert_eq!(
+            surviving(&layout, &previous),
+            previous[2..].iter().collect::<Vec<_>>()
+        );
+        assert!(layout.gen_dir(&current).is_dir());
+    }
+
+    #[test]
+    fn test_gc_age_limit_still_deletes_under_the_count_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        // Ages oldest first: 2h+1s and 1s.
+        let (previous, _) = write_previous_and_current(
+            &layout,
+            2,
+            Duration::from_secs(1),
+            Duration::from_secs(7200),
+        );
+        let retention = RetentionPolicy {
+            max_age: Duration::from_secs(3600),
+            max_previous: 3,
+        };
+
+        gc(&layout, retention).expect("gc run");
+
+        assert_eq!(surviving(&layout, &previous), vec![&previous[1]]);
+    }
+
+    #[test]
+    fn test_gc_count_cap_of_zero_deletes_all_previous_and_keeps_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let (previous, current) =
+            write_previous_and_current(&layout, 3, Duration::from_secs(1), Duration::from_secs(1));
+        let retention = RetentionPolicy {
+            max_age: Duration::from_secs(3600),
+            max_previous: 0,
+        };
+
+        gc(&layout, retention).expect("gc run");
+
+        assert!(surviving(&layout, &previous).is_empty());
+        assert!(layout.gen_dir(&current).is_dir());
+    }
+
+    #[test]
+    fn test_gc_count_cap_never_deletes_a_live_clone_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let (previous, _) =
+            write_previous_and_current(&layout, 4, Duration::from_secs(1), Duration::from_secs(1));
+        // The oldest previous generation is being cloned from.
+        let building_id = GenerationId::generate();
+        let guard = Building::start(&layout, &building_id, Some(previous[0].clone()))
+            .expect("start building");
+        let retention = RetentionPolicy {
+            max_age: Duration::from_secs(3600),
+            max_previous: 2,
+        };
+
+        gc(&layout, retention).expect("gc run");
+
+        // The parent survives over the cap; the newest two keep their slots.
+        assert_eq!(
+            surviving(&layout, &previous),
+            vec![&previous[0], &previous[2], &previous[3]]
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn test_gc_count_cap_ranks_a_live_clone_parent_inside_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = layout_in(&dir);
+        let (previous, _) =
+            write_previous_and_current(&layout, 4, Duration::from_secs(1), Duration::from_secs(1));
+        // The newest previous generation is being cloned from.
+        let building_id = GenerationId::generate();
+        let guard = Building::start(&layout, &building_id, Some(previous[3].clone()))
+            .expect("start building");
+        let retention = RetentionPolicy {
+            max_age: Duration::from_secs(3600),
+            max_previous: 2,
+        };
+
+        gc(&layout, retention).expect("gc run");
+
+        // The parent takes one of the two slots, leaving one for the rest.
+        assert_eq!(
+            surviving(&layout, &previous),
+            vec![&previous[2], &previous[3]]
+        );
+        drop(guard);
     }
 
     #[test]
@@ -454,7 +626,7 @@ mod tests {
         fs::write(layout.gen_dir(&damaged).join("index.meta"), b"{ not json")
             .expect("corrupt index.meta to force Damaged classification");
 
-        let summary = gc(&layout, Duration::from_secs(3600)).expect("gc run");
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600))).expect("gc run");
 
         assert!(!summary.removed.contains(&damaged));
         assert!(layout.gen_dir(&damaged).is_dir());
@@ -479,7 +651,7 @@ mod tests {
         write_valid_generation(&layout, &current, far_future_millis);
         layout.write_current(&current).expect("write current");
 
-        let summary = gc(&layout, Duration::from_secs(3600)).expect("gc run");
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600))).expect("gc run");
 
         assert!(summary.removed.contains(&damaged));
         assert!(!layout.gen_dir(&damaged).exists());
@@ -517,7 +689,7 @@ mod tests {
 
         // And a full `gc` run over a tree with no generation dirs left at
         // all must still complete cleanly.
-        let summary = gc(&layout, Duration::from_secs(3600))
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600)))
             .expect("gc must tolerate an already-empty gen/ dir");
         assert!(summary.removed.is_empty());
         assert!(summary.retried_later.is_empty());
@@ -543,8 +715,8 @@ mod tests {
             .expect("open gc lock");
         holder.try_lock().expect("acquire gc lock in test");
 
-        let summary =
-            gc(&layout, Duration::from_secs(3600)).expect("gc must not error when locked");
+        let summary = gc(&layout, uncapped(Duration::from_secs(3600)))
+            .expect("gc must not error when locked");
 
         assert!(summary.skipped_locked);
         assert!(summary.removed.is_empty());
@@ -608,7 +780,8 @@ mod tests {
         let mut summary = None;
         let output = capture_tracing_output(|| {
             summary = Some(
-                gc_logged(&layout, Duration::from_secs(3600), "startup").expect("gc_logged run"),
+                gc_logged(&layout, uncapped(Duration::from_secs(3600)), "startup")
+                    .expect("gc_logged run"),
             );
         });
 
@@ -633,7 +806,8 @@ mod tests {
         let mut summary = None;
         let output = capture_tracing_output(|| {
             summary = Some(
-                gc_logged(&layout, Duration::from_secs(3600), "startup").expect("gc_logged run"),
+                gc_logged(&layout, uncapped(Duration::from_secs(3600)), "startup")
+                    .expect("gc_logged run"),
             );
         });
 

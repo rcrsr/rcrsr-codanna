@@ -509,7 +509,8 @@ failure. Run `codanna index --force` first.
 ├── current          # "<id>\n" — the generation being served; rewritten via tmp + rename
 ├── gen/
 │   └── <id>/        # one generation: tantivy/, semantic/, index.meta, BUILDING | COMPLETE | DAMAGED markers
-├── gc.lock          # serializes garbage collection across processes
+├── gc.lock          # serializes garbage collection and every change of `current`
+│                    # (publish, rollback, recovery, migration, first-run setup)
 ├── publish.lock     # serializes the compare-and-swap publish
 ├── documents/       # document collections — a separate store, never part of a generation
 └── resolvers/       # path-alias config cache, unchanged
@@ -530,24 +531,27 @@ strictly read-only).
 
 ### Who writes where
 
-- **CLI writes always publish a new generation**: `codanna index`,
+- **CLI writes publish a new generation**: `codanna index`,
   `codanna index --force`, `codanna mcp --watch`, and the pre-dispatch sync that
   reconciles `add-dir`/`remove-dir` against the config. Incremental runs
-  hardlink-clone the current generation's Tantivy segments first (`cp -al`
-  semantics — milliseconds, near-zero extra disk) and then walk; `--force`
-  builds from scratch.
+  hardlink-clone the current generation's Tantivy segments and embeddings (the
+  `semantic/` files) first (`cp -al` semantics — milliseconds, near-zero extra
+  disk; a file that cannot be hardlinked is copied) and then walk; `index.meta`
+  is always copied, because it is written in place. An incremental run that
+  changed nothing discards its build. `--force` builds from scratch.
 - **The serving process mutates `current` in place** only for bounded per-file
   work: the watcher's per-file edits and batch removal waves, and scoped
   `reindex paths:[…]` calls. Every `paths`-less in-process reindex (`reindex`,
   `reindex force:true`, the watcher's catch-up) is staged into a new generation
   and swapped in under a brief write lock; readers keep querying the old
   generation until the swap.
-- **Publish is compare-and-swap** under `publish.lock`. An incremental publish
-  whose parent is no longer `current` (another process published in between)
-  fails with `GENERATION_SUPERSEDED` and leaves the index as it was; a
-  `--force` publish always wins. A from-scratch build refuses to start when free
-  disk is below the current generation's size (`INDEX_NO_SPACE_FOR_BUILD`; run
-  `--gc` first).
+- **Publish is compare-and-swap.** It holds `gc.lock` then `publish.lock`, so it
+  can wait for a running GC pass, and GC cannot delete a generation being
+  published. An incremental publish whose parent is no longer `current` (another
+  process published in between) fails with `GENERATION_SUPERSEDED` and leaves
+  the index as it was; a `--force` publish always wins. A from-scratch build
+  refuses to start when free disk is below the current generation's size
+  (`INDEX_NO_SPACE_FOR_BUILD`; run `--gc` first).
 - **Hot-reload polls `current`**, not `meta.json`'s mtime, so the server's own
   writes never trigger a reload and an external `codanna index` is picked up as
   exactly one swap. Per-file edits that land while a staged build is in flight
@@ -556,31 +560,81 @@ strictly read-only).
 
 ### Disk cost and GC
 
-Steady state is `current + previous` — the previous generation is kept as a
-rollback target; during a build it is `+ building`. GC runs after every
-publish, once at server startup, and on `codanna index --gc` — never on a timer.
-It removes orphaned builds (a build whose process died), damaged generations
-once a newer one has been served, and it logs at `INFO` only when it actually
-removed something.
+The current generation is kept together with the newest previous generations,
+by creation time, as rollback targets; during a build there is also the
+`building` one. GC runs before every build, after every publish, once at server startup, and on
+`codanna index --gc` — never on a timer. It removes orphaned builds (a build
+whose process died), damaged generations once a newer one has been served, and
+it logs at `INFO` only when it actually removed something.
 
-The `previous` generation is not kept indefinitely: its value as a rollback
-target decays with the age of the source tree, not with generation count. GC
-deletes a `previous` generation once it is older than
-`indexing.previous_generation_max_age_hours` (default `24`, i.e. one day),
-regardless of how many `previous` generations have accumulated. Set it to `0`
-to delete every `previous` generation on the next GC pass instead of waiting
-— unlike `idle_shutdown_minutes`, `0` here means immediate deletion, not
-"disabled".
+A `previous` generation is deleted as soon as **either** limit is exceeded:
+
+| `[indexing]` key                    | Default | Deletes a `previous` generation that is                             |
+| ----------------------------------- | ------- | ------------------------------------------------------------------- |
+| `previous_generation_max_age_hours` | `24`    | older than this, counted from when it was created                   |
+| `previous_generation_max_count`     | `3`     | not among this many newest `previous` generations, by creation time |
+
+Setting either key to `0` deletes every `previous` generation on the next GC
+pass — unlike `idle_shutdown_minutes`, `0` here does not mean "disabled". A
+generation that a running build is cloning from is never deleted; it still
+takes one of the counted places. Both keys are read when a process starts:
+restart any running server after changing them, or its GC passes keep the old
+limits.
+
+With the defaults there are at most 4 generation directories at rest (current
+plus 3 previous) and normally at most 5 at peak (with a build in progress).
+This bound does not include `documents/`, and it can be exceeded by concurrent
+builders, by a GC pass skipped because another process holds `gc.lock`, by a
+clone parent that a live build keeps pinned, by orphaned builds not yet
+collected, and by retained `damaged` or `incompatible` generations. Incremental
+builds share unchanged files with their parent, so the disk used is usually well
+below the sum of the generation sizes.
+
+The count limit shortens the rollback window: a few publishes in quick
+succession push older generations out well before 24 hours have passed. Every
+`paths`-less `reindex` (on the server or through `codanna mcp reindex`) and
+every catch-up that has an indexed root to walk takes a `previous` place even
+when nothing changed. An incremental `codanna index`, the pre-dispatch sync and
+`codanna mcp --watch` publish nothing when nothing changed. Raise
+`previous_generation_max_count` to keep more.
+
+Ranking uses creation time, not when a generation was last served. After
+`--rollback` to an older generation, the next publish makes it `previous` again
+at its original rank, and the following GC can delete it. To keep it, raise
+`previous_generation_max_count` and restart any running server before the next
+publish (the age limit still applies). `--rollback` without an id picks the
+newest `previous` generation, which after a rollback can be the one you just
+left.
+
+Sharing embeddings has limits: a change to a file with doc-comment embeddings
+writes a new vector file for the new generation (the whole file, not only the
+changed vectors), and a fresh rebuild (`--force`) always writes one.
 
 ### Inspecting and recovering
 
 ```bash
-codanna index --status          # one row per generation: id, state, age, size, recorded error
+codanna index --status          # one row per generation (columns below)
 codanna index --status --json
 codanna index --gc              # reclaim stale generations now
 codanna index --rollback        # point current at the newest previous generation
 codanna index --rollback <id>   # …or at a specific one (refused if it fails validation)
 ```
+
+The status columns are ID, STATE, AGE, TOUCHED, SIZE, UNSHARED, and ERROR (the
+recorded validation failure of a `damaged` generation):
+
+- **AGE** — time since the generation was created.
+- **TOUCHED** — time since it was last written: the newer of `index.meta`'s
+  `last_modified` and the Tantivy commit time (the modification time of
+  `tantivy/meta.json`), so in-place edits by a serving process count.
+- **SIZE** — the total size of the generation's files, shared ones included.
+- **UNSHARED** — what deleting that one generation would free: the bytes in
+  files that nothing else hardlinks. Bytes shared by two generations appear in
+  neither row, so the column does not sum to the total.
+
+`-` means the value is not available; UNSHARED is always `-` on non-Unix
+platforms. `--json` reports TOUCHED and UNSHARED as `touched_seconds` and
+`unshared_bytes` (`null` when unavailable).
 
 States are `current`, `previous`, `building`, `orphan`, `damaged`, and
 `incompatible` (built by a binary with different emission semantics).
@@ -588,7 +642,8 @@ States are `current`, `previous`, `building`, `orphan`, `damaged`, and
 If `current` is missing, torn, or names a generation that fails validation, the
 next open logs a `WARN` naming the failure and the generation it rolled back to,
 marks the bad one `DAMAGED` (kept for forensics until GC), and serves the newest
-valid one. `get_index_info` reports `generation: { id, state, recovered_from }`
+valid one. Recovery waits for a running GC or publish to finish, and keeps a
+pointer that became valid meanwhile. `get_index_info` reports `generation: { id, state, recovered_from }`
 so a client can tell that a rollback happened. If nothing on disk validates,
 `serve` on a genuinely empty index root bootstraps an empty generation; a root
 with damaged remnants refuses to start rather than build over the evidence —
@@ -736,6 +791,19 @@ catch-up reindex automatically:
   window, bounded to five attempts per episode; successive catch-ups are
   throttled by a short cooldown. A `REINDEX_WALK_FAILED` refusal (an indexed
   root failed to index) counts as a failed attempt and broadcasts no reload.
+- After a successful catch-up, another one fires only if a new staleness signal
+  arrived after that walk began: a backend overflow/rescan, a watch backend
+  error, or the watcher's own fallback when it cannot replay per-file edits
+  onto a new generation. Ordinary file events during the walk do not re-fire
+  it; they are handled per file. The index directory is never added to the
+  watch set, even without an ignore rule or when a followed symlink points to
+  it. On macOS the recursive watch on the root still delivers its events, and
+  the watcher discards them. If `index_path` is `.codanna` itself, that
+  directory stays watched for `settings.toml`; its index files do not trigger a
+  catch-up. On macOS, where the whole root is watched, a rescan that names only
+  directories outside the watched set is disregarded. A rescan naming only
+  `.codanna/` is disregarded unless watched directories lie below it. `target/`
+  still needs an ignore rule.
 - If it loses the race to an in-flight `reindex` MCP call, that rejection is
   not counted as a failure — the index is already being brought current — and
   it simply re-fires after the cooldown. If that rejection persists for roughly
@@ -757,8 +825,8 @@ and independent of `refresh_on_overflow` — the two keys are two triggers for
 the same machinery, not one gated by both.
 
 Know what you're opting into: this is incremental, not a wholesale rebuild.
-It clones the current generation (Tantivy segments hardlinked; the semantic
-store and `index.meta` byte-copied) and walks the registered `indexed_paths`,
+It clones the current generation (Tantivy segments and semantic store files
+hardlinked; `index.meta` byte-copied) and walks the registered `indexed_paths`,
 skipping any file whose content hash is unchanged; only files that were
 actually added, modified, or deleted while the watcher was down cost real
 CPU/embedding time — an idle workspace's catch-up is cheap regardless of
@@ -767,8 +835,11 @@ workspace size. It is staged into a new generation (see
 the previous generation until the rebuild is published, and a process killed
 mid-rebuild (OOM, `kill -9`, host crash) leaves only an orphaned build
 directory for GC — the served index is untouched. The cost is CPU and transient
-disk (`current + building`) on every start and every proxy auto-respawn,
-proportional to how much actually changed since the last convergence. With no
+disk on every start and every proxy auto-respawn. The new generation shares
+unchanged files with its parent, so the added disk is the Tantivy segments the
+run writes, `index.meta`, and, if any embedding changed, a whole new vector
+file. Each such run publishes a generation and so takes one of the `previous`
+places (see [Disk cost and GC](#disk-cost-and-gc)). With no
 `indexed_paths` still valid on disk, an episode has nothing to walk and skips
 the clone entirely, converging quietly — no `ERROR` lines, no give-up. This
 only reconciles files inside roots still registered in `indexed_paths`: if a

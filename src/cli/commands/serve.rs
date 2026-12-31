@@ -1030,7 +1030,7 @@ async fn run_stdio_server(
     // starting.
     let _ = crate::storage::generation::gc_logged(
         facade.index_layout(),
-        facade.settings().indexing.previous_generation_max_age(),
+        facade.settings().indexing.previous_generation_retention(),
         "startup",
     );
 
